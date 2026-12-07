@@ -86,6 +86,7 @@ def test_reopened_settlement_replay_binds_payload_and_actor(w):
     other = Actor(user['id'], user['username'])
     data = data_for(inv, bank, 600, 'durable-settlement-01')
     first = EventSettlements(w.svc).allocate(w.reviewer, w.company, data)
+    report = EventSettlements(w.svc).report(w.owner, w.company)
     with w.db.connect() as c:
         stored = w.db.list(c, w.company, 'event_settlement')
         audit = w.db.verify_audit(c, w.company)
@@ -101,6 +102,13 @@ def test_reopened_settlement_replay_binds_payload_and_actor(w):
         with pytest.raises(DomainError) as error:
             links.allocate(actor, w.company, changed)
         assert error.value.code == 'SETTLEMENT_KEY_CONFLICT'
+    with pytest.raises(DomainError) as error:
+        links.allocate(w.reviewer, w.company, data_for(inv, bank, 101, 'reopened-overflow-01'))
+    assert error.value.code == 'SETTLEMENT_OVERFLOW'
+    assert links.report(w.owner, w.company) == report
+    balances = {row['event_id']: row for row in report['balances']}
+    assert balances[inv['id']]['remaining'] == 500
+    assert balances[bank['id']]['remaining'] == 100
     with links.db.connect() as c:
         assert links.db.list(c, w.company, 'event_settlement') == stored
         assert links.db.verify_audit(c, w.company) == audit and audit['valid']

@@ -2,7 +2,8 @@ from __future__ import annotations
 import hashlib
 import pytest
 from price.submission_gateway import SubmissionGateway,PackageInput,PackageRevision
-from price.db import DomainError
+from price.db import Database, DomainError
+from price.service import Service
 
 
 class FakeAdapter:
@@ -51,15 +52,59 @@ def test_successful_sandbox_receipt_remains_simulated_and_unpaid(w):
     assert f.calls==1
 
 
-def test_timeout_never_causes_blind_resubmission(w):
-    g,p,f=authorized(w,'timeout')
-    result=g.submit(w.owner,w.company,p['id'])
-    assert result['state']=='OUTCOME_UNKNOWN'
-    with pytest.raises(DomainError):g.submit(w.owner,w.company,p['id'])
-    assert f.calls==1
-    reconciled=g.reconcile(w.owner,w.company,p['id'])
-    assert reconciled['state']=='SIM_RECEIVED' and not reconciled['paid']
-    assert f.calls==1
+def test_reopened_gateway_reconciles_unknown_attempt_without_resending(w, monkeypatch):
+    gateway, package, fake = authorized(w, "timeout")
+    unknown = gateway.submit(w.owner, w.company, package["id"])
+    assert unknown["state"] == "OUTCOME_UNKNOWN" and unknown["receipt"] is None
+    assert fake.calls == 1
+
+    # The synthetic remote retains its response while the local gateway restarts.
+    remote = FakeAdapter()
+    remote.saved = fake.saved.copy()
+    lookups = []
+    reconcile = remote.reconcile
+
+    def record_lookup(*, operation_id, metadata):
+        lookups.append(operation_id)
+        return reconcile(operation_id=operation_id, metadata=metadata)
+
+    monkeypatch.setattr(remote, "reconcile", record_lookup)
+    db = Database(w.db.path)
+    reopened = SubmissionGateway(Service(db), {"synthetic": remote})
+    attempt_id = unknown["attempt_id"]
+    assert set(fake.saved) == {attempt_id}
+    with db.connect() as c:
+        assert db.get(c, w.company, "submission_package", package["id"]) == unknown
+        attempts = db.list(c, w.company, "gateway_attempt")
+        assert len(attempts) == 1
+        assert attempts[0]["id"] == attempt_id
+        assert attempts[0]["package_id"] == package["id"]
+        assert attempts[0]["state"] == "OUTCOME_UNKNOWN" and attempts[0]["receipt"] is None
+
+    with pytest.raises(DomainError) as error:
+        reopened.submit(w.owner, w.company, package["id"])
+    assert error.value.code == "SUBMISSION_STATE"
+    with db.connect() as c:
+        assert db.list(c, w.company, "gateway_attempt") == attempts
+
+    received = reopened.reconcile(w.owner, w.company, package["id"])
+    assert lookups == [attempt_id]
+    assert received["state"] == "SIM_RECEIVED" and received["paid"] is False
+    assert received["attempt_id"] == attempt_id
+    assert received["receipt"] == fake.saved[attempt_id]
+    db = Database(db.path)
+    with db.connect() as c:
+        assert db.get(c, w.company, "submission_package", package["id"]) == received
+        attempts = db.list(c, w.company, "gateway_attempt")
+        assert len(attempts) == 1 and attempts[0]["id"] == attempt_id
+        assert attempts[0]["state"] == "SIM_RECEIVED" and attempts[0]["receipt"] == received["receipt"]
+
+    reopened = SubmissionGateway(Service(db), {"synthetic": remote})
+    assert reopened.reconcile(w.owner, w.company, package["id"]) == received
+    with pytest.raises(DomainError) as error:
+        reopened.submit(w.owner, w.company, package["id"])
+    assert error.value.code == "SUBMISSION_STATE"
+    assert lookups == [attempt_id] and remote.calls == 0
 
 
 def test_receipt_for_wrong_taxpayer_not_accepted(w):
