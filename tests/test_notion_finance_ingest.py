@@ -136,7 +136,8 @@ def test_viewer_cannot_apply_empty_ingest_report(scratch):
     assert after == before
 
 
-def test_foreign_company_actor_cannot_mutate_existing_draft(scratch):
+@pytest.mark.parametrize("scenario", ["replay", "same-amount-update", "amount-mismatch"])
+def test_reopened_ingest_rejects_foreign_actor_for_existing_approval(scratch, scenario):
     db, svc, company, actor = scratch
     _apply(db, actor, company, [_row("page-foreign")])
     other_company = uid("company")
@@ -155,6 +156,8 @@ def test_foreign_company_actor_cannot_mutate_existing_draft(scratch):
             UserInput(username="foreign-owner", password="Test-Only-Price-2026!", role="owner"),
         )
 
+    db = Database(db.path)
+
     def persisted_rows():
         with db.connect() as c:
             return tuple(
@@ -163,17 +166,87 @@ def test_foreign_company_actor_cannot_mutate_existing_draft(scratch):
             )
 
     before = persisted_rows()
-    report = map_snapshot([_row("page-foreign", gross=2200)], {})
+    incoming = _row("page-foreign", gross=2200 if scenario == "amount-mismatch" else 1100)
+    if scenario == "same-amount-update":
+        incoming["properties"]["거래처"] = "수정 합성 거래처"
+        incoming["lastEditedTime"] = "2026-10-01T00:00:00Z"
+    report = map_snapshot([incoming], {})
+    assert len(report.loaded) == 1 and not report.holds
     with pytest.raises(DomainError) as error:
         apply_drafts(
             db,
             Actor(foreign["id"], foreign["username"]),
             company,
             report,
-            {"page-foreign": "2026-10-01T00:00:00Z"},
+            edited_index([incoming]),
         )
     assert error.value.code == "NOT_FOUND"
     assert persisted_rows() == before
+
+
+def test_reopened_approval_replay_retains_revision_and_quarantine(scratch):
+    db, _, company, actor = scratch
+    original = _row("page-durable")
+    approval = "202601151234567890123456"
+
+    def approval_state(database):
+        with database.connect() as c:
+            key = c.execute(
+                "SELECT object_id, body_hash FROM external_ids "
+                "WHERE company_id=? AND namespace='hometax-approval' AND external_id=?",
+                (company, approval),
+            ).fetchone()
+            assert key is not None
+            transactions = database.list(c, company, "transaction")
+            assert len(transactions) == 1 and transactions[0]["id"] == key["object_id"]
+            assert not database.list(c, company, "journal")
+            history = c.execute(
+                "SELECT revision, body FROM object_history "
+                "WHERE company_id=? AND kind='transaction' AND id=? ORDER BY revision",
+                (company, key["object_id"]),
+            ).fetchall()
+            return transactions[0], tuple(key), [tuple(row) for row in history]
+
+    assert _apply(db, actor, company, [original])["inserted"] == 1
+    original_tx, original_key, original_history = approval_state(db)
+    db = Database(db.path)
+    with db.connect() as c:
+        audit = db.verify_audit(c, company)
+    replay = _apply(db, actor, company, [original])
+    assert replay["unchanged"] == 1
+    assert all(replay[field] == 0 for field in ("inserted", "updated", "quarantined", "provenance", "journals"))
+    assert approval_state(db) == (original_tx, original_key, original_history)
+    with db.connect() as c:
+        assert db.verify_audit(c, company) == audit and audit["valid"]
+
+    revised = _row("page-durable", edited="2026-10-01T00:00:00Z")
+    revised["properties"]["거래처"] = "수정 합성 거래처"
+    assert _apply(db, actor, company, [revised])["updated"] == 1
+    db = Database(db.path)
+    tx, key, history = approval_state(db)
+    assert tx["id"] == original_tx["id"] == key[0]
+    assert tx["revision"] == original_tx["revision"] + 1
+    assert tx["counterparty"] == "수정 합성 거래처"
+    assert (tx["net"], tx["tax"], tx["gross"]) == (1000, 100, 1100)
+    assert key[1] == tx["source_hash"] != original_key[1]
+    assert history[:-1] == original_history and history[-1][0] == original_tx["revision"]
+    archived = json.loads(history[-1][1])
+    assert archived["source_hash"] == original_tx["source_hash"]
+    assert archived["notion_provenance"] == original_tx["notion_provenance"]
+
+    conflict = _row("page-durable", gross=2200, edited="2026-10-02T00:00:00Z")
+    result = _apply(db, actor, company, [conflict])
+    assert result["quarantined"] == 1 and result["updated"] == result["inserted"] == 0
+    db = Database(db.path)
+    with db.connect() as c:
+        holds = db.list(c, company, "notion_quarantine")
+    assert len(holds) == 1
+    assert holds[0]["reason"] == "amount mismatch with existing hometax-approval key"
+    assert holds[0]["gross"] == 2200 and holds[0]["approval_tail"] == approval[-4:]
+    assert _apply(db, actor, company, [conflict])["quarantine"] == result["quarantine"]
+    with db.connect() as c:
+        assert db.list(c, company, "notion_quarantine") == holds
+    assert approval_state(db) == (tx, key, history)
 
 
 def test_bank_amount_change_updates_draft(scratch):
