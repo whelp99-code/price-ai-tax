@@ -243,7 +243,10 @@ def test_reopened_approval_replay_retains_revision_and_quarantine(scratch):
     assert len(holds) == 1
     assert holds[0]["reason"] == "amount mismatch with existing hometax-approval key"
     assert holds[0]["gross"] == 2200 and holds[0]["approval_tail"] == approval[-4:]
-    assert _apply(db, actor, company, [conflict])["quarantine"] == result["quarantine"]
+    conflict_replay = _apply(db, actor, company, [conflict])
+    assert conflict_replay["quarantined"] == 1
+    assert conflict_replay["updated"] == conflict_replay["inserted"] == 0
+    assert conflict_replay["quarantine"] == result["quarantine"]
     with db.connect() as c:
         assert db.list(c, company, "notion_quarantine") == holds
     assert approval_state(db) == (tx, key, history)
