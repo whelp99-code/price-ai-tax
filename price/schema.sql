@@ -32,3 +32,82 @@ CREATE TRIGGER IF NOT EXISTS automation_effect_no_delete BEFORE DELETE ON object
 CREATE INDEX IF NOT EXISTS automation_effect_grant ON objects(company_id,json_extract(body,'$.grant_id')) WHERE kind='automation_effect';
 CREATE UNIQUE INDEX IF NOT EXISTS posted_schedule_entry_unique ON objects(company_id,json_extract(body,'$.book_schedule_id'),json_extract(body,'$.book_schedule_key')) WHERE kind='journal' AND json_extract(body,'$.state')='POSTED' AND json_extract(body,'$.book_schedule_id') IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS posted_stock_entry_unique ON objects(company_id,json_extract(body,'$.inventory_reference')) WHERE kind='journal' AND json_extract(body,'$.state')='POSTED' AND json_extract(body,'$.inventory_reference') IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS bolta_intents(
+    id TEXT PRIMARY KEY,
+    company_id TEXT NOT NULL REFERENCES companies(id),
+    environment TEXT NOT NULL CHECK(environment IN ('test')),
+    crm_workspace_id TEXT NOT NULL,
+    business_event_id TEXT NOT NULL,
+    management_id TEXT NOT NULL,
+    client_reference_id TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK(operation IN ('regular','termination','change_supply_cost','double_issuance','return_goods','correction','reverse')),
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    original_issuance_key TEXT,
+    business_registration_number TEXT NOT NULL,
+    business_status TEXT,
+    business_status_checked_at TEXT,
+    recipient_email_hash TEXT NOT NULL,
+    recipient_email_verified INTEGER NOT NULL CHECK(recipient_email_verified IN (0,1)),
+    supply_evidence_ids TEXT NOT NULL CHECK(json_valid(supply_evidence_ids)),
+    supply_evidence_unambiguous INTEGER NOT NULL CHECK(supply_evidence_unambiguous IN (0,1)),
+    supply_total_krw INTEGER NOT NULL,
+    clobe_source TEXT NOT NULL CHECK(clobe_source IN ('normalized_fixture','authorized_mcp')),
+    clobe_snapshot_fresh INTEGER NOT NULL CHECK(clobe_snapshot_fresh IN (0,1)),
+    clobe_coverage_complete INTEGER NOT NULL CHECK(clobe_coverage_complete IN (0,1)),
+    clobe_reconciliation_complete INTEGER NOT NULL CHECK(clobe_reconciliation_complete IN (0,1)),
+    issuance_eligible INTEGER NOT NULL CHECK(issuance_eligible IN (0,1)),
+    dispatch_released INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_released IN (0,1)),
+    hold_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(company_id,environment,business_event_id),
+    UNIQUE(company_id,environment,management_id),
+    UNIQUE(environment,client_reference_id)
+);
+CREATE TABLE IF NOT EXISTS bolta_outbox(
+    intent_id TEXT PRIMARY KEY REFERENCES bolta_intents(id),
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    lease_token TEXT,
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bolta_legs(
+    intent_id TEXT NOT NULL REFERENCES bolta_intents(id),
+    company_id TEXT NOT NULL REFERENCES companies(id),
+    environment TEXT NOT NULL CHECK(environment IN ('test')),
+    role TEXT NOT NULL CHECK(role IN ('primary','corrected','cancellation')),
+    issuance_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    nts_transaction_id TEXT,
+    provider_code TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(intent_id,role),
+    UNIQUE(environment,issuance_key)
+);
+CREATE TABLE IF NOT EXISTS bolta_webhook_inbox(
+    environment TEXT NOT NULL CHECK(environment IN ('test')),
+    event_id TEXT NOT NULL,
+    company_id TEXT REFERENCES companies(id),
+    event_type TEXT NOT NULL,
+    issuance_key TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    state TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    applied_at TEXT,
+    PRIMARY KEY(environment,event_id)
+);
+CREATE INDEX IF NOT EXISTS bolta_webhook_pending_key ON bolta_webhook_inbox(environment,issuance_key,state);
+CREATE TABLE IF NOT EXISTS bolta_notices(
+    id TEXT PRIMARY KEY,
+    company_id TEXT NOT NULL REFERENCES companies(id),
+    intent_id TEXT NOT NULL REFERENCES bolta_intents(id),
+    business_event_id TEXT NOT NULL,
+    management_id TEXT NOT NULL,
+    code TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(intent_id,code)
+);

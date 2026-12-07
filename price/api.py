@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import sqlite3
+from typing import TYPE_CHECKING
 from .upload_routes import is_chunk_request, register_upload_routes
 from .upload_models import MAX_CHUNK_BYTES
 from pathlib import Path
@@ -23,6 +24,9 @@ from .models import (LoginInput, UserInput, EvidenceInput, TransactionInput, Fac
                      EvidenceCandidateLinkInput, EvidenceLinkConfirmInput, EvidenceLinkUnlinkInput,
                      RevisionInput, ReverseInput, PeriodInput, CoverageInput, AllocationInput, AuthorityInput,
                      CalculationInput, FilingInput, SubmitInput, PaymentInput, ConsultInput, CSVInput)
+
+if TYPE_CHECKING:
+    from .integrations.bolta_pipeline_routes import BoltaRuntime
 
 
 class BodyLimit:
@@ -55,7 +59,11 @@ async def logout_without_json_body(request: Request) -> bool:
         return False
     return (await request.body()).strip() in (b"", b"{}")
 
-def create_app(db_path: str | Path | None = None, advisor: Advisor | None = None) -> FastAPI:
+def create_app(
+    db_path: str | Path | None = None,
+    advisor: Advisor | None = None,
+    bolta_runtime: BoltaRuntime | None = None,
+) -> FastAPI:
     db = Database(db_path or os.getenv("PRICE_DB", ".data/price.sqlite3"))
     svc = Service(db, advisor)
     filing, queue = Filings(svc), Queue(svc)
@@ -170,6 +178,8 @@ def create_app(db_path: str | Path | None = None, advisor: Advisor | None = None
     register_compensation_routes(app, svc, actor)
     from .cashflow_routes import register_cashflow_routes
     register_cashflow_routes(app, svc, actor)
+    from .integrations.bolta_pipeline_routes import register_bolta_pipeline_routes
+    register_bolta_pipeline_routes(app, svc, actor, bolta_runtime)
 
     @app.get(prefix + "/overview")
     def overview(company: str, a: Actor = Depends(actor)): return svc.overview(a, company)
