@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -125,22 +125,47 @@ class Database:
         return {"valid": True, "events": count, "head": previous, "external_anchor": False}
 
     def backup(self, target: Path) -> dict[str, object]:
-        target = target.expanduser().resolve()
-        if target.exists() or target == self.path:
-            raise DomainError("TARGET_EXISTS", "기존 파일은 덮어쓰지 않습니다.")
+        return backup_database(self.path, target)
+
+
+def _table_counts(connection: sqlite3.Connection) -> dict[str, int]:
+    tables = connection.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+    counts: dict[str, int] = {}
+    for (name,) in tables:
+        identifier = '"' + name.replace('"', '""') + '"'
+        counts[name] = int(connection.execute(f"SELECT count(*) FROM {identifier}").fetchone()[0])
+    return counts
+
+
+def backup_database(source: Path, target: Path) -> dict[str, object]:
+    source = source.expanduser().resolve()
+    target = target.expanduser().resolve()
+    if target == source or target.exists():
+        raise DomainError("TARGET_EXISTS", "기존 파일은 덮어쓰지 않습니다.")
+    if not source.is_file():
+        raise DomainError("SOURCE_MISSING", "원본 데이터베이스가 없습니다.")
+
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=15)) as src:
+        # Pin the source counts and online copy to the same SQLite snapshot.
+        _ = src.execute("BEGIN")
+        version_table = src.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_version'"
+        ).fetchone()
+        if not version_table or src.execute("SELECT max(version) FROM schema_version").fetchone()[0] != 1:
+            raise DomainError("SCHEMA_VERSION", "지원하지 않는 Price 스키마입니다.")
+        counts = _table_counts(src)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with target.open("xb"):
-            pass
+        os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         try:
-            with self.connect() as src:
-                dst = sqlite3.connect(target)
-                try:
-                    src.backup(dst)
-                    check = dst.execute("PRAGMA integrity_check").fetchone()[0]
-                finally:
-                    dst.close()
-            os.chmod(target, 0o600)
-            return {"path": str(target), "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "integrity": check}
+            with closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+                if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise DomainError("BACKUP_INVALID", "백업 무결성 오류")
+                if _table_counts(dst) != counts:
+                    raise DomainError("BACKUP_COUNT_MISMATCH", "원본과 백업의 테이블 행 수가 다릅니다.")
+            with target.open("rb") as backup:
+                sha256 = hashlib.file_digest(backup, "sha256").hexdigest()
+            return {"path": str(target), "sha256": sha256, "integrity": "ok", "tables_verified": len(counts)}
         except BaseException:
             target.unlink(missing_ok=True)
             raise

@@ -8,7 +8,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-from .db import Database, DomainError
+from .db import Database, DomainError, backup_database
 from .auth import login_disabled_requested, normalize_host, public_bind_enabled, LOOPBACK_HOSTS
 from .models import CompanyInput
 from .service import Service
@@ -71,6 +71,9 @@ def main() -> None:
             finally: src.close()
             os.chmod(target, 0o600)
             print(json.dumps({"restored": str(target), "sessions_revoked": True, "external_submissions_replayed": False})); return
+        if args.command == "backup":
+            print(json.dumps(backup_database(Path(args.db), Path(args.target)), ensure_ascii=False, indent=2))
+            return
         db = Database(args.db)
         svc = Service(db)
         if args.command == "init":
@@ -82,8 +85,6 @@ def main() -> None:
                 if getpass.getpass("비밀번호 확인: ") != password: raise DomainError("PASSWORD_MISMATCH", "비밀번호가 다릅니다.")
                 company, actor = svc.auth.bootstrap(CompanyInput(name=args.company), args.username, password)
                 print(json.dumps({"company_id": company, "username": actor.username, "demo": False}, ensure_ascii=False))
-        elif args.command == "backup":
-            print(json.dumps(db.backup(Path(args.target)), ensure_ascii=False, indent=2))
         elif args.command == "disable-user":
             token, actor = svc.auth.login(args.admin, getpass.getpass("Administrator password: "))
             try:

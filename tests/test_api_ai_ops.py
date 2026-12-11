@@ -223,3 +223,71 @@ def test_foreign_or_future_database_not_mutated(tmp_path):
         c.commit();c.close();before=path.read_bytes()
         with pytest.raises(DomainError):Database(path)
         assert path.read_bytes()==before
+
+
+def test_cli_backup_copies_committed_wal_without_initializing_source(w, tmp_path):
+    target = tmp_path / "pre-start.sqlite3"
+    with w.db.connect() as source:
+        # Simulate an older version-1 DB missing an additive schema table.
+        source.execute("DROP TABLE bolta_notices")
+        w.tx()
+        assert w.db.path.with_suffix(".sqlite3-wal").stat().st_size > 0
+        original = w.db.path.read_bytes()
+        result = subprocess.run(
+            [sys.executable, "-m", "price", "--db", str(w.db.path), "backup", str(target)],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        report = json.loads(result.stdout)
+        assert report["integrity"] == "ok"
+        assert report["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+        assert target.stat().st_mode & 0o777 == 0o600
+        assert w.db.path.read_bytes() == original
+        tables = "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name"
+        source_tables = source.execute(tables).fetchall()
+        names = [row[0] for row in source_tables]
+        assert "bolta_notices" not in names
+        assert report["tables_verified"] == len(names)
+        with sqlite3.connect(target) as backup:
+            assert backup.execute(tables).fetchall() == [(name,) for name in names]
+            assert backup.execute("SELECT count(*) FROM objects WHERE kind='transaction'").fetchone() == (1,)
+
+
+def test_cli_backup_missing_source_does_not_create_database(tmp_path):
+    source = tmp_path / "missing.sqlite3"
+    target = tmp_path / "backup.sqlite3"
+    result = subprocess.run(
+        [sys.executable, "-m", "price", "--db", str(source), "backup", str(target)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["error"] == "SOURCE_MISSING"
+    assert not source.exists()
+    assert not target.exists()
+
+
+def test_operating_viewer_uses_own_session_and_single_company(w, client, monkeypatch):
+    monkeypatch.delenv("PRICE_LOGIN_DISABLED", raising=False)
+    company_path = f"/api/companies/{w.company}"
+    username = f"jarvis_price_read_{w.company}"
+    owner_headers = login(client)
+    response = client.post(
+        company_path + "/users", headers=owner_headers,
+        json={"username": username, "password": PASSWORD, "role": "viewer"},
+    )
+    assert response.status_code == 201
+    assert client.post("/api/logout", headers=owner_headers).status_code == 200
+
+    viewer_headers = login(client, username)
+    session = client.get("/api/session").json()
+    assert session["username"] == username
+    assert [(row["id"], row["role"]) for row in session["companies"]] == [(w.company, "viewer")]
+    for endpoint in ("owner/reports?start=2026-09-01&end=2026-09-30", "discrepancies", "event-settlements"):
+        assert client.get(f"{company_path}/{endpoint}").status_code == 200
+        assert client.get(f"/api/companies/{w.other_company}/{endpoint}").status_code == 404
+    assert client.post(company_path + "/event-settlements/reconcile", headers=viewer_headers, json={}).status_code == 403
+    assert client.post(
+        company_path + "/users", headers=viewer_headers,
+        json={"username": "denied-user", "password": PASSWORD, "role": "viewer"},
+    ).status_code == 403
+    assert client.post("/api/logout", headers=viewer_headers).status_code == 200
+    assert client.get(company_path + "/discrepancies").status_code == 401
