@@ -53,6 +53,31 @@ class CRMInvoiceIntentError(ValueError):
         super().__init__(code)
 
 
+_MONETARY_KEYS = frozenset({
+    "supplyCost",
+    "tax",
+    "unitPrice",
+    "supplyCostTotal",
+    "taxTotal",
+    "totalAmount",
+    "cash",
+    "check",
+    "credit",
+    "note",
+})
+_ITEM_REQUIRED_OPERATIONS = frozenset({
+    BoltaOperation.REGULAR,
+    BoltaOperation.REVERSE,
+    BoltaOperation.CORRECTION,
+    BoltaOperation.CHANGE_SUPPLY_COST,
+    BoltaOperation.RETURN_GOODS,
+})
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 class CRMInvoiceIntent(BaseModel):
     """A CRM-originated request whose identifiers are persisted before I/O."""
 
@@ -95,7 +120,35 @@ class CRMInvoiceIntent(BaseModel):
                 assert_never(unreachable)
         if "@" not in self.recipient_email:
             raise CRMInvoiceIntentError("RECIPIENT_EMAIL_INVALID")
+        self._validate_monetary_fields()
         return self
+
+    def _validate_monetary_fields(self) -> None:
+        for key in _MONETARY_KEYS:
+            if key in self.invoice and not _is_strict_int(self.invoice[key]):
+                raise CRMInvoiceIntentError("MONETARY_AMOUNT_INVALID")
+        items = self.invoice.get("items")
+        if self.operation in _ITEM_REQUIRED_OPERATIONS:
+            if not isinstance(items, list) or not items:
+                raise CRMInvoiceIntentError("INVOICE_ITEMS_REQUIRED")
+        elif items is None:
+            return
+        elif not isinstance(items, list):
+            raise CRMInvoiceIntentError("INVOICE_ITEMS_INVALID")
+        tax_type = self.invoice.get("taxType")
+        for item in items:
+            if not isinstance(item, dict):
+                raise CRMInvoiceIntentError("INVOICE_ITEMS_INVALID")
+            if not _is_strict_int(item.get("supplyCost")):
+                raise CRMInvoiceIntentError("MONETARY_AMOUNT_INVALID")
+            if "tax" in item:
+                if not _is_strict_int(item["tax"]):
+                    raise CRMInvoiceIntentError("MONETARY_AMOUNT_INVALID")
+            elif tax_type == "TAXABLE":
+                raise CRMInvoiceIntentError("MONETARY_AMOUNT_INVALID")
+            for key in _MONETARY_KEYS:
+                if key in item and not _is_strict_int(item[key]):
+                    raise CRMInvoiceIntentError("MONETARY_AMOUNT_INVALID")
 
 
 class PipelineRunResult(BaseModel):

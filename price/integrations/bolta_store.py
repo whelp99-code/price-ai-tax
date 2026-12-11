@@ -66,6 +66,12 @@ class BoltaStore:
             ).fetchone()
             if old:
                 if old["business_event_id"] == data.business_event_id and old["management_id"] == data.management_id:
+                    if self._intent_digest(data) != self._stored_intent_digest(old):
+                        raise DomainError(
+                            "BOLTA_INTENT_CONFLICT",
+                            "기존 CRM 참조 ID와 다른 내용의 의뢰는 재전송할 수 없습니다.",
+                            409,
+                        )
                     return self._intent(connection, old["id"])
                 raise DomainError("BOLTA_REFERENCE_CONFLICT", "CRM 참조 ID가 기존 의뢰와 충돌합니다.")
             original = None
@@ -354,8 +360,8 @@ class BoltaStore:
             row = connection.execute(
                 "SELECT l.intent_id,l.issuance_key,i.operation FROM bolta_legs l "
                 "JOIN bolta_intents i ON i.id=l.intent_id "
-                "WHERE i.company_id=? AND i.environment=? AND l.state='ACCEPTED' "
-                "ORDER BY l.updated_at,i.created_at,l.role LIMIT 1",
+                "WHERE i.company_id=? AND i.environment=? AND l.state IN ('ACCEPTED','FAILED') "
+                "ORDER BY CASE l.state WHEN 'ACCEPTED' THEN 0 ELSE 1 END,l.updated_at,i.created_at,l.role LIMIT 1",
                 (company, environment.value),
             ).fetchone()
             if row is None:
@@ -377,17 +383,25 @@ class BoltaStore:
     ) -> str:
         with self.db.transaction() as connection:
             # Poll selection precedes provider I/O. A webhook or another poll may
-            # decide the leg before this result returns.
-            updated = connection.execute(
-                "UPDATE bolta_legs SET state=?,nts_transaction_id=?,updated_at=? "
-                "WHERE intent_id=? AND issuance_key=? AND state='ACCEPTED'",
-                ("SUCCEEDED" if succeeded else "ACCEPTED", nts_id, now(), intent_id, issuance_key),
-            )
+            # decide the leg before this result returns. Terminal success is never
+            # reversed, while an authoritative successful poll supersedes FAILED.
+            if succeeded:
+                updated = connection.execute(
+                    "UPDATE bolta_legs SET state='SUCCEEDED',nts_transaction_id=?,provider_code=NULL,updated_at=? "
+                    "WHERE intent_id=? AND issuance_key=? AND state IN ('ACCEPTED','FAILED')",
+                    (nts_id, now(), intent_id, issuance_key),
+                )
+            else:
+                updated = connection.execute(
+                    "UPDATE bolta_legs SET nts_transaction_id=COALESCE(?,nts_transaction_id),updated_at=? "
+                    "WHERE intent_id=? AND issuance_key=? AND state IN ('ACCEPTED','FAILED')",
+                    (nts_id, now(), intent_id, issuance_key),
+                )
             if updated.rowcount:
                 current_hold = connection.execute(
                     "SELECT hold_code FROM bolta_intents WHERE id=?", (intent_id,),
                 ).fetchone()["hold_code"]
-                if hold_code and current_hold != "PAIRED_CANCELLATION_KEY_UNKNOWN":
+                if not succeeded and hold_code and current_hold != "PAIRED_CANCELLATION_KEY_UNKNOWN":
                     self._hold(connection, intent_id, hold_code)
                 self._refresh_intent(connection, intent_id)
             return self._state(connection, intent_id)
@@ -477,6 +491,44 @@ class BoltaStore:
         if not data.issuance_eligible:
             return "ISSUANCE_NOT_ELIGIBLE"
         return "PROVIDER_PREFLIGHT_REQUIRED"
+
+    @staticmethod
+    def _intent_digest(data: CRMInvoiceIntent) -> str:
+        return digest({
+            "crm_workspace_id": data.crm_workspace_id,
+            "operation": data.operation.value,
+            "payload": canonical(data.invoice),
+            "original_issuance_key": data.original_issuance_key,
+            "business_registration_number": data.business_registration_number,
+            "recipient_email_hash": digest(data.recipient_email.strip().lower()),
+            "recipient_email_verified": int(data.recipient_email_verified),
+            "supply_evidence_ids": canonical(data.supply_evidence_ids),
+            "supply_evidence_unambiguous": int(data.supply_evidence_unambiguous),
+            "clobe_source": data.clobe_source.value,
+            "clobe_snapshot_fresh": int(data.clobe_snapshot_fresh),
+            "clobe_coverage_complete": int(data.clobe_coverage_complete),
+            "clobe_reconciliation_complete": int(data.clobe_reconciliation_complete),
+            "issuance_eligible": int(data.issuance_eligible),
+        })
+
+    @staticmethod
+    def _stored_intent_digest(row) -> str:
+        return digest({
+            "crm_workspace_id": row["crm_workspace_id"],
+            "operation": row["operation"],
+            "payload": row["payload"],
+            "original_issuance_key": row["original_issuance_key"],
+            "business_registration_number": row["business_registration_number"],
+            "recipient_email_hash": row["recipient_email_hash"],
+            "recipient_email_verified": int(row["recipient_email_verified"]),
+            "supply_evidence_ids": row["supply_evidence_ids"],
+            "supply_evidence_unambiguous": int(row["supply_evidence_unambiguous"]),
+            "clobe_source": row["clobe_source"],
+            "clobe_snapshot_fresh": int(row["clobe_snapshot_fresh"]),
+            "clobe_coverage_complete": int(row["clobe_coverage_complete"]),
+            "clobe_reconciliation_complete": int(row["clobe_reconciliation_complete"]),
+            "issuance_eligible": int(row["issuance_eligible"]),
+        })
 
     @staticmethod
     def _supply_total(data: CRMInvoiceIntent) -> int:

@@ -710,3 +710,83 @@ def test_outbox_insert_failure_rolls_back_intent_and_can_retry(w):
     with w.db.connect() as connection:
         connection.execute("DROP TRIGGER fail_outbox")
     assert store.create(w.owner, w.company, data)["state"] == "HOLD"
+
+
+def test_changed_content_replay_is_rejected_for_existing_crm_identifiers(w):
+    store = BoltaStore(w.svc)
+    data = intent(bind_crm(w), w.evidence)
+    created = store.create(w.owner, w.company, data)
+    assert store.create(w.owner, w.company, data) == created
+
+    changed_invoice = deepcopy(data.invoice)
+    changed_invoice["items"][0]["supplyCost"] = 2000
+    changed_invoice["items"][0]["tax"] = 200
+    for variant in (
+        data.model_copy(update={"invoice": changed_invoice}),
+        data.model_copy(update={"recipient_email": "other@example.test"}),
+        data.model_copy(update={"issuance_eligible": False}),
+    ):
+        with pytest.raises(DomainError) as conflict:
+            store.create(w.owner, w.company, variant)
+        assert conflict.value.code == "BOLTA_INTENT_CONFLICT"
+        assert conflict.value.status == 409
+
+
+@pytest.mark.parametrize(
+    "bad_tax",
+    [100.5, True, False, "100", None],
+)
+def test_non_integer_or_boolean_tax_amounts_are_rejected_at_boundary(bad_tax):
+    bad_invoice = deepcopy(INVOICE)
+    bad_invoice["items"][0]["tax"] = bad_tax
+    with pytest.raises(ValueError, match="MONETARY_AMOUNT_INVALID"):
+        intent(str(WORKSPACE), "ev-1", invoice=bad_invoice)
+
+
+@pytest.mark.parametrize("bad_supply", [1000.5, True, False, "1000"])
+def test_non_integer_or_boolean_supply_cost_is_rejected_at_boundary(bad_supply):
+    bad_invoice = deepcopy(INVOICE)
+    bad_invoice["items"][0]["supplyCost"] = bad_supply
+    with pytest.raises(ValueError, match="MONETARY_AMOUNT_INVALID"):
+        intent(str(WORKSPACE), "ev-1", invoice=bad_invoice)
+
+
+def test_authoritative_poll_success_supersedes_failure_webhook(w):
+    from price.integrations.bolta_pipeline_webhook import TaxInvoiceFailureEvent
+
+    store = BoltaStore(w.svc)
+    workspace = bind_crm(w)
+    created = store.create(w.owner, w.company, intent(workspace, w.evidence))
+    store.complete_preflight(created["id"], BusinessRegistrationState.ACTIVE)
+    work = store.claim(w.company, BoltaEnvironment.TEST, 100)
+    store.bind_regular(work, "fail-then-poll-key")
+
+    failure_event = TaxInvoiceFailureEvent.model_validate({
+        "eventType": "TAX_INVOICE_ISSUANCE_FAILURE",
+        "data": {
+            "issuanceKey": "fail-then-poll-key",
+            "cause": {"code": "TEMP_ERROR", "message": "temporary provider error"},
+        },
+    })
+    store.receive_webhook(BoltaEnvironment.TEST, "evt-fail-1", failure_event)
+    after_fail = store.list(w.owner, w.company)[0]
+    assert after_fail["state"] == "HOLD"
+    assert after_fail["hold_code"] == "PROVIDER_ISSUANCE_FAILED"
+    assert after_fail["legs"][0]["state"] == "FAILED"
+
+    pipeline = BoltaPipeline(
+        store,
+        client_for(lambda _req: httpx.Response(200, json={
+            "issuanceKey": "fail-then-poll-key",
+            "ntsTransactionId": "synthetic-nts-recovered",
+            "issuedAt": "2026-12-05T00:00:00Z",
+        })),
+    )
+    assert pipeline.poll_once(w.company).state == "SUCCEEDED"
+    recovered = store.list(w.owner, w.company)[0]
+    assert recovered["state"] == "SUCCEEDED"
+    assert recovered["hold_code"] is None
+    assert recovered["legs"][0]["state"] == "SUCCEEDED"
+    assert recovered["legs"][0]["nts_transaction_id"] == "synthetic-nts-recovered"
+    assert recovered["legs"][0]["provider_code"] is None
+    assert store.apply_poll(created["id"], "fail-then-poll-key", hold_code="POLL_REFERENCE_UNKNOWN") == "SUCCEEDED"
