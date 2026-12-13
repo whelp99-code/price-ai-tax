@@ -189,9 +189,12 @@ class EventSettlements:
             context=self.casework._source_context(c,company) if raw_events else None
             events=[]
             stale=[]
+            after_cutoff=set()
             for event in raw_events:
+                if as_of is not None and str(event['values'].get('date') or '')[:10]>as_of.isoformat():
+                    after_cutoff.add(event['id'])
+                    continue
                 if event.get('lifecycle')!='CURRENT':continue
-                if as_of is not None and str(event['values'].get('date') or '')[:10]>as_of.isoformat():continue
                 try:events.append(self.casework._fresh_event(c,company,event['id'],context))
                 except DomainError:stale.append(event['id'])
             eligible={event['id'] for event in events}
@@ -303,7 +306,44 @@ class EventSettlements:
                     'context_hashes':sorted({e['context_hash'] for e in linked}),
                     'issues':sorted(issues),'state':state,'payable_today':None,'confirmed':False,'cash_coverage_complete':False,
 })
+            events_by_id={e['id']:e for e in events}
+            raw_crm_links=self.db.list(c,company,'crm_candidate_link')
+            crm_links=[]
+            for link in raw_crm_links:
+                if link.get('event_id') in after_cutoff:continue
+                ev=events_by_id.get(link.get('event_id'))
+                state=link.get('state','UNAPPROVED')
+                confirmed_by=link.get('confirmed_by')
+                if ev is None or ev.get('context_hash')!=link.get('context_hash'):
+                    state='SOURCE_CHANGED'
+                    confirmed_by=None
+                crm_links.append({
+                    'id':link['id'],
+                    'event_id':link['event_id'],
+                    'workspace_id':link['workspace_id'],
+                    'engagement_id':link['engagement_id'],
+                    'plan_id':link['plan_id'],
+                    'plan_version':link['plan_version'],
+                    'native_reference_id':link['native_reference_id'],
+                    'source_digest':link['source_digest'],
+                    'source_document_id':link['source_document_id'],
+                    'context_hash':link['context_hash'],
+                    'state':state,
+                    'confirmed_by':confirmed_by,
+                })
+            for ob in obligations:
+                po_id=ob.get('po_event_id')
+                matched=[l for l in crm_links if po_id is not None and l['event_id']==po_id]
+                if any(l['state']=='SOURCE_CHANGED' for l in matched):
+                    ob['crm_link_state']='SOURCE_CHANGED'
+                elif len(matched)==1 and matched[0]['state']=='CONFIRMED':
+                    ob['crm_link_state']='CONFIRMED'
+                elif len(matched)>0:
+                    ob['crm_link_state']='UNAPPROVED'
+                else:
+                    ob['crm_link_state']='UNBOUND'
             return {'allocations':allocations,'balances':balances,'purchase_obligations':obligations,
+                    'crm_links':crm_links,
                     'accounting_posted':False,'confirmed':False,'bank_cutoff_verified':False,'as_of':as_of.isoformat() if as_of else None,
                     'stale_event_ids':sorted(stale)}
 
