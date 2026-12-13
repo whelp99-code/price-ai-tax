@@ -13,7 +13,7 @@ from .submission_gateway import SubmissionGateway,PackageInput,PackageRevision
 from .release_readiness import ReleaseReadiness
 from .pipeline_health import PipelineHealth
 from .discrepancies import Discrepancies
-from .crm_bindings import CRMCompanyBindings, CRMCompanyCandidate
+from .crm_bindings import CRMCompanyBindings, CRMCompanyCandidate, CRMEventLinkInput, CRMEventLinks
 
 
 def register_operations_routes(app,service,actor_dependency):
@@ -26,6 +26,7 @@ def register_operations_routes(app,service,actor_dependency):
     p='/api/companies/{company}'
 
     crm_bindings=CRMCompanyBindings(service)
+    crm_event_links=CRMEventLinks(service)
 
     @app.post(p+'/crm-company-binding',status_code=201)
     def register_crm_company_binding(company:str,data:CRMCompanyCandidate,
@@ -35,6 +36,20 @@ def register_operations_routes(app,service,actor_dependency):
     @app.get(p+'/crm-company-binding')
     def get_crm_company_binding(company:str,a:Annotated[Actor,Depends(actor_dependency)]):
         return crm_bindings.get(a,company)
+
+    @app.post(p+'/events/{event_id}/crm-links',status_code=201)
+    def register_event_crm_link(company:str,event_id:str,data:CRMEventLinkInput,
+                                a:Annotated[Actor,Depends(actor_dependency)]):
+        return crm_event_links.register(a,company,event_id,data)
+
+    @app.post(p+'/events/{event_id}/crm-links/{link_id}/confirm')
+    def confirm_event_crm_link(company:str,event_id:str,link_id:str,
+                               a:Annotated[Actor,Depends(actor_dependency)]):
+        return crm_event_links.confirm(a,company,event_id,link_id)
+
+    @app.get(p+'/events/{event_id}/crm-links')
+    def list_event_crm_links(company:str,event_id:str,a:Annotated[Actor,Depends(actor_dependency)]):
+        return crm_event_links.list_for_event(a,company,event_id)
 
     @app.get(p+'/discrepancies')
     def list_discrepancies(company:str,a:Annotated[Actor,Depends(actor_dependency)],
