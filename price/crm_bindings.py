@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .auth import Actor
+from .casework import Casework
 from .db import DomainError, digest, now
 from .service import Service
 
@@ -114,11 +115,15 @@ class CRMEventLinks:
     def __init__(self, service: Service):
         self.service = service
         self.db = service.db
+        self.casework = Casework(service)
 
     def _event_provenance(self, connection, company: str, event_id: str) -> tuple[str, str, str]:
-        event = next((row for row in self.db.list(connection, company, "economic_event") if row["id"] == event_id), None)
-        if event is None:
-            raise DomainError("EVENT_NOT_FOUND", "연결할 경제 이벤트를 찾지 못했습니다.", 404)
+        try:
+            event = self.casework._fresh_event(connection, company, event_id)
+        except DomainError as error:
+            if error.code == "NOT_FOUND":
+                raise DomainError("EVENT_NOT_FOUND", "연결할 경제 이벤트를 찾지 못했습니다.", 404) from error
+            raise
         context_hash = str(event.get("context_hash") or "")
         doc_ids = event.get("document_ids") or []
         if not doc_ids or len(context_hash) != 64:
@@ -148,6 +153,10 @@ class CRMEventLinks:
             })
             existing = next((r for r in self.db.list(connection, company, "crm_candidate_link") if r["id"] == link_id), None)
             if existing is not None:
+                if (source_document_id, source_digest, context_hash) != (
+                    existing.get("source_document_id"), existing.get("source_digest"), existing.get("context_hash")
+                ):
+                    raise DomainError("CRM_LINK_SOURCE_CHANGED", "원본 증빙이 바뀌어 연결을 재확인해야 합니다.", 409)
                 return existing
             row = self.db.create(connection, company, "crm_candidate_link", {
                 "event_id": event_id,
@@ -184,27 +193,36 @@ class CRMEventLinks:
             if (binding is None or binding.get("confirmed_by_human") is not True
                     or binding.get("crm_workspace_id") != link.get("workspace_id")):
                 raise DomainError("CRM_BINDING_UNCONFIRMED", "대표가 확정한 회사 단위 CRM 연결이 필요합니다.", 409)
-            _, source_digest, context_hash = self._event_provenance(connection, company, event_id)
-            if source_digest != link.get("source_digest") or context_hash != link.get("context_hash"):
+            try:
+                provenance = self._event_provenance(connection, company, event_id)
+            except DomainError as error:
+                if error.code not in {"SOURCE_CHANGED", "EVENT_NOT_FOUND", "EVENT_PROVENANCE_REQUIRED"}:
+                    raise
+                provenance = None
+            if provenance == (link.get("source_document_id"), link.get("source_digest"), link.get("context_hash")):
+                if link.get("state") == "CONFIRMED":
+                    return link
+                updated = {
+                    **link,
+                    "state": "CONFIRMED",
+                    "confirmed_by": actor.id,
+                    "confirmed_at": now(),
+                    "financial_confirmation": False,
+                }
+                saved = self.db.replace(connection, company, "crm_candidate_link", link_id, updated, link["revision"])
+                self.db.audit(connection, company, actor.id, "crm_candidate_link.confirmed", link_id, {
+                    "event_id": event_id,
+                    "engagement_id": link["engagement_id"],
+                    "financial_confirmation": False,
+                })
+                return saved
+            if link.get("state") != "SOURCE_CHANGED":
                 updated = {**link, "state": "SOURCE_CHANGED", "confirmed_by": None, "confirmed_at": None}
                 self.db.replace(connection, company, "crm_candidate_link", link_id, updated, link["revision"])
-                raise DomainError("CRM_LINK_SOURCE_CHANGED", "원본 증빙이 바뀌어 연결을 재확인해야 합니다.", 409)
-            if link.get("state") == "CONFIRMED":
-                return link
-            updated = {
-                **link,
-                "state": "CONFIRMED",
-                "confirmed_by": actor.id,
-                "confirmed_at": now(),
-                "financial_confirmation": False,
-            }
-            saved = self.db.replace(connection, company, "crm_candidate_link", link_id, updated, link["revision"])
-            self.db.audit(connection, company, actor.id, "crm_candidate_link.confirmed", link_id, {
-                "event_id": event_id,
-                "engagement_id": link["engagement_id"],
-                "financial_confirmation": False,
-            })
-            return saved
+                self.db.audit(connection, company, actor.id, "crm_candidate_link.source_changed", link_id, {
+                    "event_id": event_id,
+                })
+        raise DomainError("CRM_LINK_SOURCE_CHANGED", "원본 증빙이 바뀌어 연결을 재확인해야 합니다.", 409)
 
     def list_for_event(self, actor: Actor, company: str, event_id: str) -> dict[str, object]:
         with self.db.connect() as connection:

@@ -1,20 +1,17 @@
 """Tests for G-04 event-level CRM links and G-06 isolated registration override."""
 import json
-from datetime import date
-from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
 from price.api import create_app
-from price.crm_bindings import CRMCompanyBindings, CRMCompanyCandidate, CRMEventLinkInput, CRMEventLinks
-from price.db import DomainError
-from price.finance_ops import FinanceOps
+from price.extractions import Extractions, ReprocessInput
 from tests.conftest import PASSWORD
 from tests.test_payable_coverage import INVOICE, PO, cash_sources, coverage
 
 
-def test_event_crm_link_lifecycle_and_owner_report_projection(w, tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_change", ["reprocessed", "superseded"])
+def test_event_crm_link_lifecycle_and_owner_report_projection(w, tmp_path, monkeypatch, source_change):
     work, _ = coverage(w, [PO, INVOICE, cash_sources()])
     po_event = next(e for e in work.list(w.owner, w.company) if e["kind"] == "purchase_order")
 
@@ -86,3 +83,45 @@ def test_event_crm_link_lifecycle_and_owner_report_projection(w, tmp_path, monke
         assert body["payable_coverage"]["crm_links"][0]["state"] == "CONFIRMED"
         assert body["payable_coverage"]["purchase_obligations"][0]["crm_link_state"] == "CONFIRMED"
         assert body["journal_ids"] == []
+
+        earlier = client.get(
+            f"/api/companies/{w.company}/owner/reports",
+            params={"start": "2026-08-01", "end": "2026-08-31"},
+        )
+        assert earlier.status_code == 200
+        assert earlier.json()["payable_coverage"]["crm_links"] == []
+
+        if source_change == "reprocessed":
+            extracts = Extractions(w.svc)
+            doc = extracts.uploads.document(w.owner, w.company, po_event["document_ids"][0])
+            extracts.reprocess(w.owner, w.company, doc["id"], ReprocessInput(
+                expected_revision=doc["revision"],
+                idempotency_key="reparse-crm-source",
+                reason="source parser revalidation",
+            ))
+        else:
+            with w.db.transaction() as connection:
+                event = w.db.get(connection, w.company, "economic_event", po_event["id"])
+                w.db.replace(connection, w.company, "economic_event", event["id"],
+                             {**event, "lifecycle": "SUPERSEDED"}, event["revision"])
+
+        stale_registration = client.post(link_url, headers=hdrs, json={
+            "workspace_id": ws_id,
+            "engagement_id": "eng-blro-synth-s1",
+            "plan_id": "plan-synth-s1",
+            "plan_version": 2,
+        })
+        assert stale_registration.status_code == 409
+        assert stale_registration.json()["code"] == "SOURCE_CHANGED"
+
+        for _ in range(2):
+            stale_confirmation = client.post(f"{link_url}/{link['id']}/confirm", headers=hdrs, json={})
+            assert stale_confirmation.status_code == 409
+            assert stale_confirmation.json()["code"] == "CRM_LINK_SOURCE_CHANGED"
+            listing = client.get(link_url)
+            assert listing.status_code == 200
+            stored = listing.json()["links"][0]
+            assert stored["state"] == "SOURCE_CHANGED"
+            assert stored["confirmed_by"] is None
+            assert stored["confirmed_at"] is None
+            assert stored["revision"] == r_conf.json()["revision"] + 1

@@ -189,9 +189,12 @@ class EventSettlements:
             context=self.casework._source_context(c,company) if raw_events else None
             events=[]
             stale=[]
+            after_cutoff=set()
             for event in raw_events:
+                if as_of is not None and str(event['values'].get('date') or '')[:10]>as_of.isoformat():
+                    after_cutoff.add(event['id'])
+                    continue
                 if event.get('lifecycle')!='CURRENT':continue
-                if as_of is not None and str(event['values'].get('date') or '')[:10]>as_of.isoformat():continue
                 try:events.append(self.casework._fresh_event(c,company,event['id'],context))
                 except DomainError:stale.append(event['id'])
             eligible={event['id'] for event in events}
@@ -307,6 +310,7 @@ class EventSettlements:
             raw_crm_links=self.db.list(c,company,'crm_candidate_link')
             crm_links=[]
             for link in raw_crm_links:
+                if link.get('event_id') in after_cutoff:continue
                 ev=events_by_id.get(link.get('event_id'))
                 state=link.get('state','UNAPPROVED')
                 confirmed_by=link.get('confirmed_by')
