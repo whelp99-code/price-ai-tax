@@ -12,7 +12,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, plan_bank, plan_invoices
+from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, pending_count, plan_bank, plan_invoices
 from price.db import Database
 from price.owner_decisions import load_decisions
 
@@ -52,7 +52,7 @@ def main() -> None:
         side["count"] += 1
         side["gross"] += draft.gross
     result: dict[str, object] = {
-        "applied": False, "planned": totals, "skipped": invoices.skipped,
+        "applied": False, "planned": totals, "pending": pending_count(db, company, (bank, invoices)), "skipped": invoices.skipped,
         "conflicts": [*invoices.conflicts, *cancelled_after_recording(db, company, invoices)],
         "advances": [[str(draft.event_date), draft.gross] for draft, _ in bank.drafts if draft.use_type == "other"],
     }

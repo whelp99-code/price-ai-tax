@@ -173,27 +173,33 @@ def ledger_state(db: Database, company: str) -> tuple[list[Recorded], set[str]]:
     return recorded, approvals
 
 
+def _imported(db: Database, company: str) -> set[str]:
+    with db.connect() as c:
+        return {row["external_id"] for row in c.execute(
+            "SELECT external_id FROM external_ids WHERE company_id=? AND namespace=?", (company, NS_CLOBE))}
+
+
+def pending_count(db: Database, company: str, plans: Iterable[ClobePlan]) -> int:
+    imported = _imported(db, company)
+    return sum(draft.external_id not in imported for plan in plans for draft, _approval in plan.drafts)
+
+
 def cancelled_after_recording(db: Database, company: str, plan: ClobePlan) -> list[dict[str, Any]]:
     """Cancelled invoices an earlier import already put in the ledger. A person has to reverse them there."""
-    with db.connect() as c:
-        return [
-            {**item, "reason": "cancelled after it was recorded"} for item in plan.skipped
-            if c.execute(
-                "SELECT 1 FROM external_ids WHERE company_id=? AND namespace=? AND external_id=?",
-                (company, NS_CLOBE, f"clobe-invoice:{item['id']}")).fetchone()
-        ]
+    imported = _imported(db, company)
+    return [
+        {**item, "reason": "cancelled after it was recorded"} for item in plan.skipped
+        if f"clobe-invoice:{item['id']}" in imported
+    ]
 
 
 def apply_plan(db: Database, actor: Actor, company: str, plans: Iterable[ClobePlan]) -> dict[str, int]:
     svc = Service(db)
+    imported = _imported(db, company)
     created = unchanged = 0
     for plan in plans:
         for draft, approval in plan.drafts:
-            with db.connect() as c:
-                known = c.execute(
-                    "SELECT 1 FROM external_ids WHERE company_id=? AND namespace=? AND external_id=?",
-                    (company, NS_CLOBE, draft.external_id)).fetchone()
-            if known:
+            if draft.external_id in imported:
                 unchanged += 1
                 continue
             row = svc.create_transaction(actor, company, draft)

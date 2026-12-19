@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, plan_bank, plan_invoices
+from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, pending_count, plan_bank, plan_invoices
 from price.db import Database
 from price.models import CompanyInput
 from price.notion_finance_ingest import apply_drafts, edited_index
@@ -130,7 +130,9 @@ def test_invoice_cancelled_after_recording_is_reported(ledger):
     db, company, actor = ledger
     first = plan_invoices([_invoice("A-1", 1100)], set(), AFTER)
     assert cancelled_after_recording(db, company, first) == []
+    assert pending_count(db, company, (first,)) == 1
     apply_plan(db, actor, company, (first,))
+    assert pending_count(db, company, (first,)) == 0
     later = plan_invoices([_invoice("A-1", 1100), _invoice("A-2", -1100)], set(), AFTER)
     assert later.drafts == []
     assert [(item["id"], item["gross"]) for item in cancelled_after_recording(db, company, later)] == [("A-1", 1100)]
