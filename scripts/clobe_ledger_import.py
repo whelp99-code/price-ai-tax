@@ -12,7 +12,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from price.clobe_ledger import apply_plan, ledger_state, plan_bank, plan_invoices
+from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, plan_bank, plan_invoices
 from price.db import Database
 from price.owner_decisions import load_decisions
 
@@ -22,7 +22,7 @@ _ingest = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_ingest)
 
 
-def read_export(directory: Path, pattern: str) -> list[dict]:
+def read_export(directory: Path, pattern: str) -> list[dict[str, object]]:
     files = [path for path in sorted(directory.glob(pattern)) if ".details." not in path.name]
     if not files:
         raise SystemExit(f"no {pattern} in {directory}")
@@ -53,6 +53,7 @@ def main() -> None:
         side["gross"] += draft.gross
     result: dict[str, object] = {
         "applied": False, "planned": totals, "skipped": invoices.skipped,
+        "conflicts": [*invoices.conflicts, *cancelled_after_recording(db, company, invoices)],
         "advances": [[str(draft.event_date), draft.gross] for draft, _ in bank.drafts if draft.use_type == "other"],
     }
     if args.apply:

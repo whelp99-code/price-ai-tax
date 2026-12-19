@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from price.clobe_ledger import apply_plan, ledger_state, plan_bank, plan_invoices
+from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, plan_bank, plan_invoices
 from price.db import Database
 from price.models import CompanyInput
 from price.notion_finance_ingest import apply_drafts, edited_index
@@ -116,13 +116,24 @@ def test_bank_plan_rejects_an_export_with_a_missing_row():
         plan_bank([_tx(1, "2026-11-20T10:00:00", 100), _tx(2, "2026-11-21T10:00:00", 500, income=100)], [], AFTER, [])
 
 
-def test_invoice_plan_drops_a_cancelled_pair_and_rejects_an_orphan_amendment():
+def test_invoice_plan_drops_a_cancelled_pair_and_sets_an_orphan_amendment_aside():
     pair = [_invoice("A-1", 1100), _invoice("A-2", -1100), _invoice("A-3", 2200, tax_type="TAX_FREE"), _invoice("A-4", 3300)]
     plan = plan_invoices(pair, {"A4"}, AFTER)
     assert [(d.gross, d.tax_category, approval) for d, approval in plan.drafts] == [(2200, "exempt", "A3")]
     assert {item["id"] for item in plan.skipped} == {"A-1", "A-2"}
-    with pytest.raises(ValueError, match="has no original"):
-        plan_invoices([_invoice("B-1", -1100)], set(), AFTER)
+    orphan = plan_invoices([_invoice("B-1", -1100), _invoice("B-2", 5500)], set(), AFTER)
+    assert [(item["id"], item["gross"]) for item in orphan.conflicts] == [("B-1", -1100)]
+    assert [d.gross for d, _ in orphan.drafts] == [5500]
+
+
+def test_invoice_cancelled_after_recording_is_reported(ledger):
+    db, company, actor = ledger
+    first = plan_invoices([_invoice("A-1", 1100)], set(), AFTER)
+    assert cancelled_after_recording(db, company, first) == []
+    apply_plan(db, actor, company, (first,))
+    later = plan_invoices([_invoice("A-1", 1100), _invoice("A-2", -1100)], set(), AFTER)
+    assert later.drafts == []
+    assert [(item["id"], item["gross"]) for item in cancelled_after_recording(db, company, later)] == [("A-1", 1100)]
 
 
 def test_reimport_changes_nothing_and_notion_adopts_the_clobe_rows(ledger):
