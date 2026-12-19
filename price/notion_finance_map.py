@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlparse
 from pydantic import JsonValue
 
 from .models import TransactionInput
+from .owner_decisions import ADVANCE_PURPOSE, OwnerDecision, find_decision
 
 CLASSIFICATION: dict[
     str,
@@ -85,6 +86,10 @@ class Mapped:
         return False
 
 
+def is_exempt(item: object) -> bool:
+    return isinstance(item, Mapped) and item.draft.tax_category == "exempt"
+
+
 @dataclass
 class MapReport:
     rows: int = 0
@@ -105,6 +110,13 @@ class MapReport:
 
     def purchase_loaded_gross(self) -> int:
         return sum(item.gross for item in self.loaded if item.direction == "purchase")
+
+    def purchase_taxable_gross(self) -> int:
+        """Comparable with the Hometax tax-invoice export, which has no tax-free invoices."""
+        return sum(
+            item.gross for item in self.loaded
+            if item.direction == "purchase" and not is_exempt(item)
+        )
 
 
 def _money(value: JsonValue, label: str) -> int | Hold:
@@ -279,7 +291,25 @@ def _counterparty(props: Mapping[str, JsonValue]) -> str:
     return (head or title or "unknown")[:160]
 
 
-def map_row(row: Mapping[str, JsonValue]) -> Mapped | Hold:
+def _event_date(props: Mapping[str, JsonValue]) -> date | None:
+    processed_date = props.get("실제 처리일")
+    return _date_from(
+        processed_date if isinstance(processed_date, str) else None,
+        str(props.get("거래명") or ""),
+        str(props.get("자연키") or ""),
+        str(props.get("메모") or ""),
+    )
+
+
+def _row_decision(row: Mapping[str, JsonValue], decisions: list[OwnerDecision]) -> OwnerDecision | None:
+    properties = row.get("properties")
+    props = properties if isinstance(properties, Mapping) else row
+    gross = props.get("합계")
+    party = f"{_counterparty(props)} {props.get('거래명') or ''}"
+    return find_decision(decisions, _event_date(props), gross if isinstance(gross, int) else None, party)
+
+
+def map_row(row: Mapping[str, JsonValue], decision: OwnerDecision | None = None) -> Mapped | Hold:
     """Map one snapshot finance object. Does not read a database."""
     page_id = str(row.get("sourceId") or "").strip()
     properties = row.get("properties")
@@ -329,7 +359,18 @@ def map_row(row: Mapping[str, JsonValue]) -> Mapped | Hold:
             approval=approval,
             issue_date=issue_date,
         )
-    if kind == "invoice" and tax == 0:
+    treatment = decision.treatment if decision else None
+    fits = {
+        None: True,
+        "not_invoice": classification == "매입" and tax == 0 and approval is None,
+        "exempt": kind == "invoice" and tax == 0,
+        "advance": direction == "payment",
+    }[treatment]
+    if not fits:
+        return Hold(page_id, classification, f"owner decision {treatment} does not fit this row; not fixed", net, tax, gross, issue_date=issue_date, approval_tail=approval_tail, approval=approval)
+    if treatment == "not_invoice":
+        classification, kind, direction, issue_date = "기타출금", "bank", "payment", None
+    if kind == "invoice" and tax == 0 and treatment != "exempt":
         return Hold(
             page_id,
             classification,
@@ -341,7 +382,7 @@ def map_row(row: Mapping[str, JsonValue]) -> Mapped | Hold:
             approval_tail=approval_tail,
             approval=approval,
         )
-    if kind == "invoice" and not _invoice_tax_within_one_won(net, tax):
+    if kind == "invoice" and treatment != "exempt" and not _invoice_tax_within_one_won(net, tax):
         return Hold(
             page_id,
             classification,
@@ -353,16 +394,10 @@ def map_row(row: Mapping[str, JsonValue]) -> Mapped | Hold:
             approval_tail=approval_tail,
             approval=approval,
         )
-    processed_date = props.get("실제 처리일")
-    event_date = _date_from(
-        processed_date if isinstance(processed_date, str) else None,
-        str(props.get("거래명") or ""),
-        str(props.get("자연키") or ""),
-        str(props.get("메모") or ""),
-    )
+    event_date = _event_date(props)
     if event_date is None:
         return Hold(page_id, classification, "no event date; not fixed", net, tax, gross, issue_date=issue_date, approval_tail=approval_tail, approval=approval)
-    tax_category = "standard" if kind == "invoice" else "unknown"
+    tax_category = "exempt" if treatment == "exempt" else "standard" if kind == "invoice" else "unknown"
     keys = {"notion-page": page_id}
     if approval:
         keys["hometax-approval"] = approval
@@ -381,6 +416,8 @@ def map_row(row: Mapping[str, JsonValue]) -> Mapped | Hold:
         gross=gross,
         tax_category=tax_category,
         deductible=None,
+        use_type="other" if treatment == "advance" else "expense",
+        business_purpose=ADVANCE_PURPOSE if treatment == "advance" else "",
         evidence_ids=evidence,
     )
     return Mapped(
@@ -446,13 +483,17 @@ def purchase_match_verdict(loaded_gross: int, hometax_gross: int, holds: list[Ho
 def map_snapshot(
     rows: list[Mapping[str, JsonValue]],
     external_purchases: Mapping[str, tuple[int, int, int]] | None = None,
+    decisions: list[OwnerDecision] | None = None,
 ) -> MapReport:
     report = MapReport(rows=len(rows))
     external_purchases = external_purchases or {}
-    for row in rows:
-        item = apply_external_amount_conflict(map_row(row), external_purchases)
+    chosen = [_row_decision(row, decisions or []) for row in rows]
+    for row, decision in zip(rows, chosen):
+        item = apply_external_amount_conflict(map_row(row, decision), external_purchases)
         properties = row.get("properties")
         props = properties if isinstance(properties, Mapping) else row
+        if decision is not None and chosen.count(decision) > 1:
+            item = Hold(item.page_id, str(props.get("구분") or ""), "owner decision matches more than one row; not fixed", item.net, item.tax, item.gross, issue_date=item.issue_date, approval=item.approval)
         biz = supplier_biz_digits(props)
         if biz:
             item = replace(item, supplier_biz=biz)
