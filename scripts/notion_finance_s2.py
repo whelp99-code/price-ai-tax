@@ -19,7 +19,8 @@ from pathlib import Path
 from price.auth import Actor
 from price.db import Database, digest
 from price.models import CompanyInput
-from price.notion_finance_map import MapReport, Mapped, Hold, map_snapshot, purchase_match_verdict
+from price.notion_finance_map import MapReport, Mapped, Hold, is_exempt, map_snapshot, purchase_match_verdict
+from price.owner_decisions import load_decisions
 from price.ingest_safety import text_decode
 from price.service import Service
 
@@ -784,7 +785,7 @@ def reconciliation(
     hometax_gross = sum(item[2] for item in hometax.values())
     held_gross = sum(item.gross or 0 for item in report.holds if _purchase_hold(item))
     loaded_gross = report.purchase_loaded_gross()
-    verdict = purchase_match_verdict(loaded_gross, hometax_gross, report.holds)
+    verdict = purchase_match_verdict(report.purchase_taxable_gross(), hometax_gross, report.holds)
     separate = report.hometax_separate
     warnings = [item for item in separate if item.get("auxiliary_matched") != "1"]
     purchase_holds = [item for item in report.holds if _purchase_hold(item)]
@@ -794,6 +795,7 @@ def reconciliation(
         if getattr(item, "classification", "") == "매입"
         and _APPROVAL_COMPACT.fullmatch(getattr(item, "approval", None) or "")
         and item.approval not in hometax
+        and not is_exempt(item)
     }
     if purchase_holds or unmatched or (period_report and period_report.get("blocked")):
         verdict = {
@@ -868,6 +870,7 @@ def main() -> None:
     parser.add_argument("--hometax-dir", type=Path, required=True)
     parser.add_argument("--load", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--decisions", type=Path)
     parser.add_argument("--period-start")
     parser.add_argument("--period-end")
     args = parser.parse_args()
@@ -878,7 +881,7 @@ def main() -> None:
         parse_period_arg(args.period_end, "period end") if args.period_end else None,
     )
     hometax, separate = read_hometax_purchase_sources(args.hometax_dir, period)
-    report = map_snapshot(payload["finance"], hometax)
+    report = map_snapshot(payload["finance"], hometax, load_decisions(args.decisions))
     report.hometax_separate = separate
     period_report = purchase_period_report(report, period)
     report = scope_purchase_report(report, period)

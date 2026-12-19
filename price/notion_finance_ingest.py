@@ -6,6 +6,7 @@ Amount mismatches against an existing hometax-approval key are quarantined.
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Any, Mapping
 
 from .auth import Actor
@@ -17,6 +18,7 @@ from .service import Service, WRITERS
 NS_PAGE = "transaction:notion"
 NS_APPROVAL = "hometax-approval"
 NS_QUARANTINE = "notion-quarantine"
+NS_CLOBE = "transaction:clobe"
 KIND_QUARANTINE = "notion_quarantine"
 
 def _create_draft(draft: TransactionInput) -> TransactionInput:
@@ -92,6 +94,36 @@ def _page_object(c, company: str, external_id: str) -> str | None:
         (company, NS_PAGE, external_id),
     ).fetchone()
     return None if row is None else row["object_id"]
+
+
+def _clobe_twins(c, company: str, item: Mapped) -> list[str]:
+    """Clobe drafts of this same transaction that no Notion page owns yet."""
+    rows = c.execute(
+        """SELECT o.id, o.body FROM objects o
+           JOIN external_ids e ON e.company_id=o.company_id AND e.object_id=o.id AND e.namespace=?
+           WHERE o.company_id=? AND o.kind='transaction'
+             AND json_extract(o.body,'$.direction')=? AND json_extract(o.body,'$.gross')=?
+             AND NOT EXISTS (SELECT 1 FROM external_ids p
+                             WHERE p.company_id=o.company_id AND p.object_id=o.id AND p.namespace=?)""",
+        (NS_CLOBE, company, item.direction, item.gross, NS_PAGE),
+    ).fetchall()
+    if item.kind == "invoice":
+        owner = _approval_owner(c, company, item.approval) if item.approval else None
+        return [row["id"] for row in rows if row["id"] == owner]
+    gaps = {
+        row["id"]: abs((date.fromisoformat(json.loads(row["body"])["event_date"]) - item.draft.event_date).days)
+        for row in rows
+    }
+    closest = min(gaps.values(), default=None)
+    return [] if closest is None or closest > 3 else [key for key, gap in gaps.items() if gap == closest]
+
+
+def _adopt(db: Database, company: str, object_id: str, draft: TransactionInput) -> None:
+    with db.transaction() as c:
+        c.execute(
+            "INSERT INTO external_ids VALUES(?,?,?,?,?)",
+            (company, NS_PAGE, draft.external_id, digest(draft.model_dump(mode="json")), object_id),
+        )
 
 
 def _upsert_quarantine(db: Database, actor: Actor, company: str, page_id: str, body: dict) -> None:
@@ -220,7 +252,7 @@ def apply_drafts(
     svc = Service(db)
     with db.connect() as c:
         svc.auth.guard(c, actor, company, WRITERS)
-    inserted = updated = quarantined = unchanged = provenance_writes = 0
+    inserted = updated = quarantined = unchanged = provenance_writes = adopted = 0
     disappeared: list[str] = []
     quarantine_rows: list[dict[str, Any]] = []
     seen_pages: set[str] = set()
@@ -249,11 +281,19 @@ def apply_drafts(
             existing_id = _page_object(c, company, item.draft.external_id)
             owner = _approval_owner(c, company, approval) if approval else None
             stored = _stored_amounts(c, company, owner) if owner else None
-            blocked = existing_id is not None and _journal_blocks(c, company, existing_id)
+            twins = _clobe_twins(c, company, item) if existing_id is None else []
+            blocked = any(_journal_blocks(c, company, key) for key in (existing_id, *twins) if key)
         incoming = (item.net, item.tax, item.gross)
         if approval and owner and stored is not None and stored != incoming:
             hold(item, "amount mismatch with existing hometax-approval key", edited, approval)
             continue
+        if len(twins) > 1:
+            hold(item, "more than one clobe draft matches; not fixed", edited, approval)
+            continue
+        if twins and not blocked:
+            _adopt(db, company, twins[0], item.draft)
+            existing_id = twins[0]
+            adopted += 1
         if approval and owner and existing_id is None:
             hold(item, "hometax-approval key already used", edited, approval)
             continue
@@ -307,6 +347,7 @@ def apply_drafts(
     return {
         "inserted": inserted,
         "updated": updated,
+        "adopted": adopted,
         "quarantined": quarantined,
         "unchanged": unchanged,
         "provenance": provenance_writes,

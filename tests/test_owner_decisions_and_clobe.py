@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from price.clobe_ledger import apply_plan, ledger_state, plan_bank, plan_invoices
+from price.db import Database
+from price.models import CompanyInput
+from price.notion_finance_ingest import apply_drafts, edited_index
+from price.notion_finance_map import Hold, Mapped, map_snapshot
+from price.owner_decisions import OwnerDecision
+from price.service import Service
+
+AFTER = date(2026, 11, 13)
+
+
+def _decision(day, gross, party, treatment):
+    return OwnerDecision(event_date=date.fromisoformat(day), gross=gross, party=party, treatment=treatment, evidence="synthetic", decided_on=date(2026, 12, 19))
+
+
+def _notion(page, kind, gross, title, day, tax=0, approval="") -> Mapping[str, Any]:
+    return {"sourceId": page, "properties": {
+        "구분": kind, "금액": gross - tax, "부가세": tax, "합계": gross, "거래명": title, "실제 처리일": day,
+        "자연키": f"invoice|{approval}" if approval else f"bank-tx-{page}",
+    }}
+
+
+def _tx(ident, at, balance, out=0, income=0, name="거래처"):
+    return {"transactionId": ident, "transactionAt": at, "afterBalance": float(balance), "outAmount": float(out), "inAmount": float(income), "transactionName": name, "transactionDescription": "적요"}
+
+
+def _invoice(ident, total, day="2026-11-20", kind="PURCHASE", tax_type="NORMAL"):
+    tax = 0 if tax_type == "TAX_FREE" else round(total / 11)
+    return {"id": ident, "type": kind, "reportingDate": day, "supplyValue": float(total - tax), "taxAmount": float(tax), "totalAmount": float(total), "taxationType": tax_type,
+            "supplierCompanyName": "공급사", "contractorCompanyName": "고객사", "supplierRegNumber": "1", "contractorRegNumber": "2", "repItems": "품목"}
+
+
+@pytest.fixture
+def ledger(tmp_path: Path):
+    db = Database(tmp_path / "scratch.sqlite3")
+    company, actor = Service(db).auth.bootstrap(CompanyInput(name="scratch-clobe"), "scratch-clobe", "scratch-secret-clobe")
+    return db, company, actor
+
+
+def _ingest(ledger, rows, decisions=None):
+    db, company, actor = ledger
+    return apply_drafts(db, actor, company, map_snapshot(rows, {}, decisions), edited_index(rows))
+
+
+def _bodies(ledger):
+    db, company, _actor = ledger
+    with db.connect() as c:
+        return db.list(c, company, "transaction")
+
+
+def test_owner_decisions_set_each_treatment():
+    rows = [
+        _notion("a", "매입", 3000500, "합성 기술료 | 2026-09-23", "2026-09-23"),
+        _notion("b", "매입", 30290, "합성 관리비 | 2026-09-16", None, approval="202609161026091600000001"),
+        _notion("c", "기타출금", 24000500, "합성인 | 2026-06-13", "2026-06-13"),
+    ]
+    report = map_snapshot(rows, {}, [
+        _decision("2026-09-23", 3000500, "기술료", "not_invoice"),
+        _decision("2026-09-16", 30290, "관리비", "exempt"),
+        _decision("2026-06-13", 24000500, "합성인", "advance"),
+    ])
+    payment, exempt, advance = report.loaded
+    assert report.holds == []
+    assert (payment.direction, payment.kind) == ("payment", "bank")
+    assert (exempt.direction, exempt.draft.tax_category) == ("purchase", "exempt")
+    assert (advance.draft.use_type, advance.draft.business_purpose) == ("other", "가지급금")
+    assert report.by_class == {"기타출금": 2, "매입": 1}
+    assert (report.purchase_loaded_gross(), report.purchase_taxable_gross()) == (30290, 0)
+
+
+@pytest.mark.parametrize("decision", [
+    _decision("2026-09-23", 3000000, "기술료", "not_invoice"),
+    _decision("2026-09-24", 3000500, "기술료", "not_invoice"),
+    _decision("2026-09-23", 3000500, "다른곳", "not_invoice"),
+    _decision("2026-09-23", 3000500, "기술료", "advance"),
+])
+def test_decision_that_does_not_match_the_row_keeps_it_held(decision):
+    report = map_snapshot([_notion("a", "매입", 3000500, "합성 기술료 | 2026-09-23", "2026-09-23")], {}, [decision])
+    assert report.loaded == [] and isinstance(report.holds[0], Hold)
+
+
+def test_decision_matching_two_rows_is_held():
+    rows = [_notion(page, "기타출금", 5000, "합성인 | 2026-06-13", "2026-06-13") for page in ("a", "b")]
+    report = map_snapshot(rows, {}, [_decision("2026-06-13", 5000, "합성인", "advance")])
+    assert report.loaded == [] and len(report.holds) == 2
+
+
+def test_bank_plan_skips_recorded_rows_and_keeps_the_decided_older_row(ledger):
+    _ingest(ledger, [_notion("a", "기타출금", 10500, "이미 기록 | 2026-11-14", "2026-11-14")])
+    rows = [
+        _tx(1, "2026-06-13T10:00:00", 90000, out=10000, name="합성인"),
+        _tx(2, "2026-11-13T10:00:00", 80000, out=10000, name="범위 밖"),
+        _tx(3, "2026-11-14T10:00:00", 69500, out=10500, name="이미 기록"),
+        _tx(4, "2026-11-20T10:00:00", 99500, income=30000, name="새 입금"),
+        _tx(4, "2026-11-20T10:00:00", 99500, income=30000, name="새 입금"),
+    ]
+    recorded, _approvals = ledger_state(ledger[0], ledger[1])
+    plan = plan_bank(rows, recorded, AFTER, [_decision("2026-06-13", 10000, "합성인", "advance")])
+    assert [(d.external_id, d.direction, d.gross, d.use_type) for d, _ in plan.drafts] == [
+        ("clobe-tx:1", "payment", 10000, "other"), ("clobe-tx:4", "receipt", 30000, "expense"),
+    ]
+
+
+def test_bank_plan_rejects_an_export_with_a_missing_row():
+    with pytest.raises(ValueError, match="balance does not continue"):
+        plan_bank([_tx(1, "2026-11-20T10:00:00", 100), _tx(2, "2026-11-21T10:00:00", 500, income=100)], [], AFTER, [])
+
+
+def test_invoice_plan_drops_a_cancelled_pair_and_rejects_an_orphan_amendment():
+    pair = [_invoice("A-1", 1100), _invoice("A-2", -1100), _invoice("A-3", 2200, tax_type="TAX_FREE"), _invoice("A-4", 3300)]
+    plan = plan_invoices(pair, {"A4"}, AFTER)
+    assert [(d.gross, d.tax_category, approval) for d, approval in plan.drafts] == [(2200, "exempt", "A3")]
+    assert {item["id"] for item in plan.skipped} == {"A-1", "A-2"}
+    with pytest.raises(ValueError, match="has no original"):
+        plan_invoices([_invoice("B-1", -1100)], set(), AFTER)
+
+
+def test_reimport_changes_nothing_and_notion_adopts_the_clobe_rows(ledger):
+    db, company, actor = ledger
+    exports = [_tx(1, "2026-11-20T10:00:00", 90000, out=10000)], [_invoice("20261120-11026112-04100a1b", 1100)]
+
+    def run():
+        recorded, approvals = ledger_state(db, company)
+        return apply_plan(db, actor, company, (plan_bank(exports[0], recorded, AFTER, []), plan_invoices(exports[1], approvals, AFTER)))
+
+    assert run() == {"created": 2, "unchanged": 0}
+    assert run() == {"created": 0, "unchanged": 2}
+    before = {item["id"] for item in _bodies(ledger)}
+
+    notion = [_notion("bank", "기타출금", 10000, "거래처 | 2026-11-21", "2026-11-21")]
+    result = _ingest(ledger, notion)
+    assert (result["inserted"], result["adopted"]) == (0, 1)
+    assert {item["id"] for item in _bodies(ledger)} == before
+    assert _ingest(ledger, notion)["unchanged"] == 1
+    assert run() == {"created": 0, "unchanged": 2}
+
+
+def test_two_equal_clobe_rows_are_not_guessed(ledger):
+    db, company, actor = ledger
+    rows = [_tx(1, "2026-11-20T10:00:00", 90000, out=10000), _tx(2, "2026-11-20T11:00:00", 80000, out=10000)]
+    apply_plan(db, actor, company, (plan_bank(rows, [], AFTER, []),))
+    result = _ingest(ledger, [_notion("bank", "기타출금", 10000, "거래처 | 2026-11-20", "2026-11-20")])
+    assert (result["adopted"], result["inserted"], result["quarantined"]) == (0, 0, 1)
+    assert json.dumps(result["quarantine"]).count("more than one clobe draft") == 1
+
+
+def test_no_decisions_keeps_the_previous_mapping():
+    row = _notion("a", "기타출금", 5000, "거래처 | 2026-06-13", "2026-06-13")
+    mapped = map_snapshot([row]).loaded[0]
+    assert isinstance(mapped, Mapped)
+    assert (mapped.draft.use_type, mapped.draft.business_purpose) == ("expense", "")

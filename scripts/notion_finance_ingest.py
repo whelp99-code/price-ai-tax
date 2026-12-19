@@ -19,6 +19,7 @@ import importlib.util
 
 from price.notion_finance_ingest import apply_drafts, edited_index
 from price.notion_finance_map import Hold, Mapped, map_snapshot
+from price.owner_decisions import load_decisions
 
 
 def _purchase_approval(item: Mapped | Hold) -> str | None:
@@ -114,6 +115,7 @@ def main() -> None:
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--hometax-dir", type=Path)
     parser.add_argument("--backup-dir", type=Path)
+    parser.add_argument("--decisions", type=Path)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     db_path = refuse_demo(args.db)
@@ -132,7 +134,7 @@ def main() -> None:
             raise SystemExit("period requires --hometax-dir")
         hometax, separate = {}, []
         period = None
-    mapped = map_snapshot(finance, hometax)
+    mapped = map_snapshot(finance, hometax, load_decisions(args.decisions))
     period_report = purchase_period_report(mapped, period) if period is not None else None
     if period_report is not None and period_report["blocked"]:
         raise SystemExit(missing_issue_date_message(mapped))
