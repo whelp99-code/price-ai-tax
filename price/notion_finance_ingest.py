@@ -69,6 +69,10 @@ def _journal_blocks(c, company: str, object_id: str) -> bool:
     return row is not None
 
 
+def _allocated(db: Database, c, company: str, object_id: str) -> bool:
+    return any(object_id in (row["bank_id"], row["invoice_id"]) for row in db.list(c, company, "allocation"))
+
+
 def _approval_owner(c, company: str, approval: str) -> str | None:
     row = c.execute(
         "SELECT object_id FROM external_ids WHERE company_id=? AND namespace=? AND external_id=?",
@@ -315,6 +319,10 @@ def apply_drafts(
             continue
         with db.connect() as c:
             current = db.get(c, company, "transaction", existing_id)
+            allocated = _allocated(db, c, company, existing_id)
+        if allocated and (current["net"], current["tax"], current["gross"]) != incoming:
+            hold(item, "allocations exist; amount not overwritten", edited, approval)
+            continue
         if _same_business(current, item.draft):
             if _stamp_provenance(db, company, existing_id, provenance):
                 provenance_writes += 1
