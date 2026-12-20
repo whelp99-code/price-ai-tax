@@ -147,6 +147,13 @@ class AllocationInput(Input):
     reason: Text
 
 
+class BankFeeInput(Input):
+    expected_revision: Annotated[StrictInt, Field(gt=0)]
+    # Capped so that an unpaid balance cannot be written off as a transfer fee.
+    amount: Annotated[StrictInt, Field(ge=0, le=5_000)]
+    reason: Text
+
+
 class AuthorityInput(Input):
     title: Annotated[str, Field(min_length=1, max_length=200)]
     url: Annotated[str, Field(max_length=1200)]

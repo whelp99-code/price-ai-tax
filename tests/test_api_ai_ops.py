@@ -40,6 +40,15 @@ def test_public_health_and_authenticated_data(client,w):
     assert client.post('/api/logout',json={},headers=h).status_code==200
     assert client.get('/api/session').status_code==401
 
+def test_bank_fee_route_records_fee_and_rejects_write_off(client,w):
+    bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500,tax_category='unknown')
+    path='/api/companies/'+w.company+'/transactions/'+bank['id']+'/bank-fee'; h=login(client)
+    body={'expected_revision':bank['revision'],'amount':500,'reason':'송금 수수료'}
+    assert client.post(path,json={**body,'amount':5001},headers=h).status_code==422
+    r=client.post(path,json=body,headers=h)
+    assert r.status_code==200,r.text
+    assert (r.json()['bank_fee'],r.json()['gross'])==(500,10500)
+
 def test_cookie_csrf_origin_and_host_defences(client,w):
     r=client.post('/api/login',json={'username':'test-owner','password':PASSWORD})
     assert 'HttpOnly' in r.headers['set-cookie'] and 'SameSite=strict' in r.headers['set-cookie']

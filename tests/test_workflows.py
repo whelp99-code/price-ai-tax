@@ -87,6 +87,32 @@ def test_partial_and_full_reconciliation(w):
     w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=sale['id'],amount=600,reason='잔여 수금'))
     assert w.analyze(bank)['journal']['state']=='VALIDATED'
 
+def test_bank_fee_splits_payment_and_caps_allocation(w):
+    purchase=w.tx(direction='purchase',deductible=True,net=10000,tax=1000,gross=11000)
+    bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500,tax_category='unknown')
+    bank=w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=bank['revision'],amount=500,reason='송금 수수료'))
+    with pytest.raises(DomainError) as error: w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=10001,reason='초과'))
+    assert error.value.code=='OVER_ALLOCATION'
+    assert w.analyze(bank)['case']['state']=='NEEDS_FACTS'
+    w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=10000,reason='공급가 지급'))
+    journal=w.analyze(bank)['journal']
+    assert journal['state']=='VALIDATED'
+    assert [(x['account'],x['side'],x['amount']) for x in journal['lines']]==[('payable','debit',10000),('expense','debit',500),('cash','credit',10500)]
+
+def test_bank_fee_only_on_unposted_payments(w):
+    receipt=w.tx(kind='bank',direction='receipt',net=1100,tax=0,gross=1100,tax_category='unknown')
+    with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,receipt['id'],BankFeeInput(expected_revision=receipt['revision'],amount=500,reason='입금'))
+    assert error.value.code=='BANK_FEE_MISMATCH'
+    purchase=w.tx(direction='purchase',deductible=True)
+    bank=w.tx(kind='bank',direction='payment',net=1100,tax=0,gross=1100,tax_category='unknown')
+    w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=1100,reason='전액 지급'))
+    with w.db.connect() as c: revision=w.db.get(c,w.company,'transaction',bank['id'])['revision']
+    with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=revision,amount=500,reason='이미 전액 배분'))
+    assert error.value.code=='OVER_ALLOCATION'
+    w.post(bank)
+    with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=revision,amount=0,reason='확정 후 변경'))
+    assert error.value.code=='POSTED_BANK_IMMUTABLE'
+
 def test_reconciliation_wrong_direction(w):
     sale=w.tx(); payment=w.tx(kind='bank',direction='payment',net=1100,tax=0,gross=1100)
     with pytest.raises(DomainError): w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=payment['id'],invoice_id=sale['id'],amount=100,reason='wrong'))
