@@ -108,6 +108,12 @@ def test_bank_fee_recorder_cannot_approve_the_journal(w):
     with pytest.raises(DomainError) as error: w.svc.transition_journal(w.reviewer,w.company,journal['id'],'approve',journal['revision'],'본인 승인')
     assert error.value.code=='SELF_APPROVAL'
 
+def test_bank_fee_must_leave_an_amount_to_allocate(w):
+    bank=w.tx(kind='bank',direction='payment',net=5000,tax=0,gross=5000,tax_category='unknown')
+    with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=bank['revision'],amount=5000,reason='전액 수수료'))
+    assert error.value.code=='BANK_FEE_MISMATCH'
+    assert w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=bank['revision'],amount=500,reason='송금 수수료'))['bank_fee']==500
+
 def test_bank_fee_only_on_unposted_payments(w):
     receipt=w.tx(kind='bank',direction='receipt',net=1100,tax=0,gross=1100,tax_category='unknown')
     with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,receipt['id'],BankFeeInput(expected_revision=receipt['revision'],amount=500,reason='입금'))

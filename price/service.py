@@ -470,6 +470,8 @@ class Service:
             self._locked(c, company, bank["event_date"])
             if bank["kind"] != "bank" or bank["direction"] != "payment" or bank["currency"] != "KRW":
                 raise DomainError("BANK_FEE_MISMATCH", "송금 수수료는 원화 출금 거래에만 기록합니다.")
+            if data.amount >= bank["gross"]:
+                raise DomainError("BANK_FEE_MISMATCH", "송금 수수료는 출금액보다 작아야 합니다.")
             if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
                 raise DomainError("POSTED_BANK_IMMUTABLE", "확정 은행 전표의 수수료는 정정 검토가 필요합니다.")
             allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == ident)

@@ -289,8 +289,8 @@ def test_other_page_cannot_take_existing_approval(scratch):
     assert n == 1
 
 
-@pytest.mark.parametrize("gross, outcome", [(10500, "provenance"), (12500, "updated")])
-def test_page_refresh_keeps_recorded_bank_fee(scratch, gross, outcome):
+@pytest.mark.parametrize("gross, outcome, fee", [(10500, "provenance", 500), (12500, "updated", 500), (500, "updated", None)])
+def test_page_refresh_keeps_bank_fee_below_the_payment(scratch, gross, outcome, fee):
     db, svc, company, actor = scratch
     _apply(db, actor, company, [_row("page-fee", gross=10500, classification="기타출금")])
     with db.connect() as c:
@@ -300,7 +300,7 @@ def test_page_refresh_keeps_recorded_bank_fee(scratch, gross, outcome):
     assert result[outcome] == 1
     with db.connect() as c:
         refreshed = db.get(c, company, "transaction", tx["id"])
-    assert (refreshed["gross"], refreshed["bank_fee"]) == (gross, 500)
+    assert (refreshed["gross"], refreshed.get("bank_fee")) == (gross, fee)
     assert refreshed["notion_provenance"]["last_edited_time"] == "2026-10-01T01:00:00.000Z"
 
 

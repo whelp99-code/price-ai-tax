@@ -196,8 +196,8 @@ def _replace_draft(
     body_hash = digest(values)
     with db.transaction() as c:
         current = db.get(c, company, "transaction", object_id)
-        # The fee was recorded in the ledger, not on the page, so a page refresh must not drop it.
-        fee = {"bank_fee": current["bank_fee"]} if "bank_fee" in current and draft.direction == "payment" else {}
+        # The fee was recorded in the ledger, not on the page: keep it while it is still part of a larger payment.
+        fee = {"bank_fee": current["bank_fee"]} if draft.direction == "payment" and current.get("bank_fee", 0) < draft.gross and "bank_fee" in current else {}
         db.replace(
             c,
             company,
