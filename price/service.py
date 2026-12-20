@@ -338,7 +338,7 @@ class Service:
             tx = self.db.get(c, company, "transaction", journal["transaction_id"])
             contributors.add(tx["author"])
             contributors.update(row[0] for row in c.execute(
-                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action='transaction.facts_updated'",
+                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded')",
                 (company, tx["id"])))
         return contributors
 
