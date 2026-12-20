@@ -22,7 +22,7 @@ from .worker import Queue
 from . import __version__
 from .models import (LoginInput, UserInput, EvidenceInput, TransactionInput, FactsInput, JournalInput,
                      EvidenceCandidateLinkInput, EvidenceLinkConfirmInput, EvidenceLinkUnlinkInput,
-                     RevisionInput, ReverseInput, PeriodInput, CoverageInput, AllocationInput, AuthorityInput,
+                     RevisionInput, ReverseInput, PeriodInput, CoverageInput, AllocationInput, BankFeeInput, AuthorityInput,
                      CalculationInput, FilingInput, SubmitInput, PaymentInput, ConsultInput, CSVInput)
 
 if TYPE_CHECKING:
@@ -227,6 +227,9 @@ def create_app(
     @app.post(prefix + "/transactions/{ident}/evidence-links/{evidence_id}/unlink")
     def unlink_evidence(company: str, ident: str, evidence_id: str, data: EvidenceLinkUnlinkInput, a: Actor = Depends(actor)):
         return svc.unlink_evidence_candidate(a, company, ident, evidence_id, data)
+
+    @app.post(prefix + "/transactions/{ident}/bank-fee")
+    def bank_fee(company: str, ident: str, data: BankFeeInput, a: Actor = Depends(actor)): return svc.record_bank_fee(a, company, ident, data)
 
     @app.post(prefix + "/transactions/{ident}/analyze")
     def analyze(company: str, ident: str, a: Actor = Depends(actor)): return svc.analyze(a, company, ident)

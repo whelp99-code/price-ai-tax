@@ -10,7 +10,7 @@ from datetime import date
 from typing import Any, Mapping
 
 from .auth import Actor
-from .db import Database, digest
+from .db import Database, digest, payload
 from .models import TransactionInput
 from .notion_finance_map import Hold, Mapped, MapReport
 from .service import Service, WRITERS
@@ -67,6 +67,10 @@ def _journal_blocks(c, company: str, object_id: str) -> bool:
         (company, object_id),
     ).fetchone()
     return row is not None
+
+
+def _allocated(db: Database, c, company: str, object_id: str) -> bool:
+    return any(object_id in (row["bank_id"], row["invoice_id"]) for row in db.list(c, company, "allocation"))
 
 
 def _approval_owner(c, company: str, approval: str) -> str | None:
@@ -156,12 +160,7 @@ def _stamp_provenance(db: Database, company: str, object_id: str, provenance: di
             company,
             "transaction",
             object_id,
-            {
-                **_tx_fields(current),
-                "source_hash": current.get("source_hash"),
-                "author": current.get("author"),
-                "notion_provenance": provenance,
-            },
+            {**payload(current), "notion_provenance": provenance},
             current["revision"],
         )
     return True
@@ -201,12 +200,14 @@ def _replace_draft(
     body_hash = digest(values)
     with db.transaction() as c:
         current = db.get(c, company, "transaction", object_id)
+        # The fee was recorded in the ledger, not on the page: keep it while it is still part of a larger payment.
+        fee = {"bank_fee": current["bank_fee"]} if draft.direction == "payment" and current.get("bank_fee", 0) < draft.gross and "bank_fee" in current else {}
         db.replace(
             c,
             company,
             "transaction",
             object_id,
-            {**values, "source_hash": body_hash, "author": author, "notion_provenance": provenance},
+            {**values, **fee, "source_hash": body_hash, "author": author, "notion_provenance": provenance},
             current["revision"],
         )
         c.execute(
@@ -318,6 +319,10 @@ def apply_drafts(
             continue
         with db.connect() as c:
             current = db.get(c, company, "transaction", existing_id)
+            allocated = _allocated(db, c, company, existing_id)
+        if allocated and (current["net"], current["tax"], current["gross"]) != incoming:
+            hold(item, "allocations exist; amount not overwritten", edited, approval)
+            continue
         if _same_business(current, item.draft):
             if _stamp_provenance(db, company, existing_id, provenance):
                 provenance_writes += 1

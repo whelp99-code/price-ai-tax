@@ -10,7 +10,7 @@ from .auth import Actor, Auth
 from .db import Database, DomainError, canonical, digest, now, payload, uid
 from .models import (TransactionInput, FactsInput, EvidenceCandidateLinkInput, EvidenceLinkConfirmInput,
                      EvidenceLinkUnlinkInput, JournalInput, PeriodInput, CoverageInput,
-                     AllocationInput, AuthorityInput, CalculationInput, UserInput, ConsultInput)
+                     AllocationInput, BankFeeInput, AuthorityInput, CalculationInput, UserInput, ConsultInput)
 from .evidence import decode_evidence
 from .calculations import validate_lines
 from .ai import Advisor
@@ -338,7 +338,7 @@ class Service:
             tx = self.db.get(c, company, "transaction", journal["transaction_id"])
             contributors.add(tx["author"])
             contributors.update(row[0] for row in c.execute(
-                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action='transaction.facts_updated'",
+                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded')",
                 (company, tx["id"])))
         return contributors
 
@@ -402,7 +402,7 @@ class Service:
                 questions.append("이 매입세액의 공제 가능 여부와 근거를 확인해 주세요.")
         else:
             allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == tx["id"])
-            if allocated != tx["gross"]: questions.append("은행 거래를 청구 거래와 전액 대사해 주세요.")
+            if allocated + tx.get("bank_fee", 0) != tx["gross"]: questions.append("은행 거래를 청구 거래와 전액 대사해 주세요.")
         if blockers or questions:
             return {"state": "BLOCKED_SCOPE" if blockers else "NEEDS_FACTS", "questions": questions, "blockers": blockers, "risk": "high" if blockers else "unknown", "lines": []}
         def line(account, side, amount):
@@ -417,7 +417,8 @@ class Service:
         elif tx["direction"] == "receipt":
             line("cash", "debit", tx["gross"]); line("receivable", "credit", tx["gross"])
         else:
-            line("payable", "debit", tx["gross"]); line("cash", "credit", tx["gross"])
+            fee = tx.get("bank_fee", 0)
+            line("payable", "debit", tx["gross"] - fee); line("expense", "debit", fee); line("cash", "credit", tx["gross"])
         return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required", "lines": lines}
 
     def analyze(self, actor, company, ident, expected_revision=None):
@@ -451,7 +452,7 @@ class Service:
             allocations = self.db.list(c, company, "allocation")
             bank_total = sum(a["amount"] for a in allocations if a["bank_id"] == bank["id"])
             inv_total = sum(a["amount"] for a in allocations if a["invoice_id"] == invoice["id"])
-            if bank_total + data.amount > bank["gross"] or inv_total + data.amount > invoice["gross"]:
+            if bank_total + data.amount > bank["gross"] - bank.get("bank_fee", 0) or inv_total + data.amount > invoice["gross"]:
                 raise DomainError("OVER_ALLOCATION", "배분 금액이 미대사 잔액을 초과합니다.")
             if any(j.get("transaction_id") == bank["id"] and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
                 raise DomainError("POSTED_BANK_IMMUTABLE", "확정 은행 전표의 배분은 정정 검토가 필요합니다.")
@@ -460,6 +461,26 @@ class Service:
             self._supersede(c, company, bank["id"])
             self.db.audit(c, company, actor.id, "reconciliation.allocated", rec["id"], {"amount": data.amount})
             return rec
+
+    def record_bank_fee(self, actor, company, ident, data: BankFeeInput):
+        """Set aside the transfer fee the bank withdrew together with a payment, so the rest can be allocated to invoices."""
+        with self.db.transaction() as c:
+            self.auth.guard(c, actor, company, WRITERS)
+            bank = self.db.get(c, company, "transaction", ident)
+            self._locked(c, company, bank["event_date"])
+            if bank["kind"] != "bank" or bank["direction"] != "payment" or bank["currency"] != "KRW":
+                raise DomainError("BANK_FEE_MISMATCH", "송금 수수료는 원화 출금 거래에만 기록합니다.")
+            if data.amount >= bank["gross"]:
+                raise DomainError("BANK_FEE_MISMATCH", "송금 수수료는 출금액보다 작아야 합니다.")
+            if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+                raise DomainError("POSTED_BANK_IMMUTABLE", "확정 은행 전표의 수수료는 정정 검토가 필요합니다.")
+            allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == ident)
+            if allocated + data.amount > bank["gross"]:
+                raise DomainError("OVER_ALLOCATION", "수수료와 배분 금액의 합이 출금액을 초과합니다.")
+            changed = self.db.replace(c, company, "transaction", ident, {**payload(bank), "bank_fee": data.amount}, data.expected_revision)
+            self._supersede(c, company, ident)
+            self.db.audit(c, company, actor.id, "transaction.bank_fee_recorded", ident, {"amount": data.amount, "reason": data.reason})
+            return changed
 
     def create_period(self, actor, company, data: PeriodInput):
         with self.db.transaction() as c:

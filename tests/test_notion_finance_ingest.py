@@ -8,7 +8,7 @@ import pytest
 
 from price.auth import Actor
 from price.db import Database, DomainError, canonical, now, uid
-from price.models import CompanyInput, UserInput
+from price.models import AllocationInput, BankFeeInput, CompanyInput, UserInput
 from price.notion_finance_ingest import apply_drafts, edited_index
 from price.notion_finance_map import map_snapshot
 from price.service import Service
@@ -287,6 +287,37 @@ def test_other_page_cannot_take_existing_approval(scratch):
     with db.connect() as c:
         n = c.execute("SELECT count(*) FROM objects WHERE kind='transaction'").fetchone()[0]
     assert n == 1
+
+
+@pytest.mark.parametrize("gross, outcome, fee", [(10500, "provenance", 500), (12500, "updated", 500), (500, "updated", None)])
+def test_page_refresh_keeps_bank_fee_below_the_payment(scratch, gross, outcome, fee):
+    db, svc, company, actor = scratch
+    _apply(db, actor, company, [_row("page-fee", gross=10500, classification="기타출금")])
+    with db.connect() as c:
+        tx = db.list(c, company, "transaction")[0]
+    svc.record_bank_fee(actor, company, tx["id"], BankFeeInput(expected_revision=tx["revision"], amount=500, reason="송금 수수료"))
+    result = _apply(db, actor, company, [_row("page-fee", gross=gross, classification="기타출금", edited="2026-10-01T01:00:00.000Z")])
+    assert result[outcome] == 1
+    with db.connect() as c:
+        refreshed = db.get(c, company, "transaction", tx["id"])
+    assert (refreshed["gross"], refreshed.get("bank_fee")) == (gross, fee)
+    assert refreshed["notion_provenance"]["last_edited_time"] == "2026-10-01T01:00:00.000Z"
+
+
+def test_allocated_payment_amount_is_not_overwritten(scratch):
+    db, svc, company, actor = scratch
+    purchase = _row("page-purchase", gross=11000)
+    _apply(db, actor, company, [purchase, _row("page-paid", gross=10500, classification="기타출금")])
+    with db.connect() as c:
+        rows = {tx["direction"]: tx for tx in db.list(c, company, "transaction")}
+    bank = rows["payment"]
+    svc.record_bank_fee(actor, company, bank["id"], BankFeeInput(expected_revision=bank["revision"], amount=500, reason="송금 수수료"))
+    svc.allocate(actor, company, AllocationInput(bank_id=bank["id"], invoice_id=rows["purchase"]["id"], amount=10000, reason="대사"))
+    result = _apply(db, actor, company, [purchase, _row("page-paid", gross=10200, classification="기타출금", edited="2026-10-01T01:00:00.000Z")])
+    assert (result["updated"], result["quarantined"]) == (0, 1)
+    with db.connect() as c:
+        kept = db.get(c, company, "transaction", bank["id"])
+    assert (kept["gross"], kept["bank_fee"]) == (10500, 500)
 
 
 def test_posted_journal_blocks_update(scratch):
