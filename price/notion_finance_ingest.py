@@ -10,7 +10,7 @@ from datetime import date
 from typing import Any, Mapping
 
 from .auth import Actor
-from .db import Database, digest
+from .db import Database, digest, payload
 from .models import TransactionInput
 from .notion_finance_map import Hold, Mapped, MapReport
 from .service import Service, WRITERS
@@ -156,12 +156,7 @@ def _stamp_provenance(db: Database, company: str, object_id: str, provenance: di
             company,
             "transaction",
             object_id,
-            {
-                **_tx_fields(current),
-                "source_hash": current.get("source_hash"),
-                "author": current.get("author"),
-                "notion_provenance": provenance,
-            },
+            {**payload(current), "notion_provenance": provenance},
             current["revision"],
         )
     return True
@@ -201,12 +196,14 @@ def _replace_draft(
     body_hash = digest(values)
     with db.transaction() as c:
         current = db.get(c, company, "transaction", object_id)
+        # The fee was recorded in the ledger, not on the page, so a page refresh must not drop it.
+        fee = {"bank_fee": current["bank_fee"]} if "bank_fee" in current and draft.direction == "payment" else {}
         db.replace(
             c,
             company,
             "transaction",
             object_id,
-            {**values, "source_hash": body_hash, "author": author, "notion_provenance": provenance},
+            {**values, **fee, "source_hash": body_hash, "author": author, "notion_provenance": provenance},
             current["revision"],
         )
         c.execute(

@@ -8,7 +8,7 @@ import pytest
 
 from price.auth import Actor
 from price.db import Database, DomainError, canonical, now, uid
-from price.models import CompanyInput, UserInput
+from price.models import BankFeeInput, CompanyInput, UserInput
 from price.notion_finance_ingest import apply_drafts, edited_index
 from price.notion_finance_map import map_snapshot
 from price.service import Service
@@ -287,6 +287,21 @@ def test_other_page_cannot_take_existing_approval(scratch):
     with db.connect() as c:
         n = c.execute("SELECT count(*) FROM objects WHERE kind='transaction'").fetchone()[0]
     assert n == 1
+
+
+@pytest.mark.parametrize("gross, outcome", [(10500, "provenance"), (12500, "updated")])
+def test_page_refresh_keeps_recorded_bank_fee(scratch, gross, outcome):
+    db, svc, company, actor = scratch
+    _apply(db, actor, company, [_row("page-fee", gross=10500, classification="기타출금")])
+    with db.connect() as c:
+        tx = db.list(c, company, "transaction")[0]
+    svc.record_bank_fee(actor, company, tx["id"], BankFeeInput(expected_revision=tx["revision"], amount=500, reason="송금 수수료"))
+    result = _apply(db, actor, company, [_row("page-fee", gross=gross, classification="기타출금", edited="2026-10-01T01:00:00.000Z")])
+    assert result[outcome] == 1
+    with db.connect() as c:
+        refreshed = db.get(c, company, "transaction", tx["id"])
+    assert (refreshed["gross"], refreshed["bank_fee"]) == (gross, 500)
+    assert refreshed["notion_provenance"]["last_edited_time"] == "2026-10-01T01:00:00.000Z"
 
 
 def test_posted_journal_blocks_update(scratch):
