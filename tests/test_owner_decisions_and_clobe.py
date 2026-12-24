@@ -126,6 +126,20 @@ def test_invoice_plan_drops_a_cancelled_pair_and_sets_an_orphan_amendment_aside(
     assert [d.gross for d, _ in orphan.drafts] == [5500]
 
 
+def test_amendment_cancels_the_original_it_names_not_a_reissue_of_the_same_amount():
+    reissue = _invoice("20261222-10000001-aaaa0001", 1100, day="2026-12-22", kind="SALES")
+    original = _invoice("20261219-10000002-bbbb0002", 1100, day="2026-12-19", kind="SALES")
+    amendment = {**_invoice("20261219-10000002-cccc0003", -1100, day="2026-12-19", kind="SALES"),
+                 "note": "당초 승인번호(20261219-10000002-bbbb0002)"}
+    plan = plan_invoices([reissue, amendment, original], set(), AFTER)
+    assert [draft.external_id for draft, _ in plan.drafts] == ["clobe-invoice:20261222-10000001-aaaa0001"]
+    assert {item["id"] for item in plan.skipped} == {original["id"], amendment["id"]}
+
+    missing = plan_invoices([reissue, amendment], set(), AFTER)
+    assert [draft.external_id for draft, _ in missing.drafts] == ["clobe-invoice:20261222-10000001-aaaa0001"]
+    assert [item["id"] for item in missing.conflicts] == [amendment["id"]]
+
+
 def test_invoice_cancelled_after_recording_is_reported(ledger):
     db, company, actor = ledger
     first = plan_invoices([_invoice("A-1", 1100)], set(), AFTER)
