@@ -161,6 +161,15 @@ def test_invoice_cancelled_after_recording_is_reported(ledger):
     assert cancelled_after_recording(db, company, later) == []
 
 
+def test_cancelled_bank_row_does_not_come_back_from_clobe(ledger):
+    db, company, actor = ledger
+    _ingest(ledger, [_notion("a", "기타출금", 10500, "거래처 | 2026-11-14", "2026-11-14")])
+    tx, = _bodies(ledger)
+    Service(db).cancel_transaction(actor, company, tx["id"], tx["revision"], "취소")
+    recorded, _approvals = ledger_state(db, company)
+    assert plan_bank([_tx(1, "2026-11-14T10:00:00", 69500, out=10500)], recorded, AFTER, []).drafts == []
+
+
 def test_reimport_changes_nothing_and_notion_adopts_the_clobe_rows(ledger):
     db, company, actor = ledger
     exports = [_tx(1, "2026-11-20T10:00:00", 90000, out=10000)], [_invoice("20261120-11026112-04100a1b", 1100)]
