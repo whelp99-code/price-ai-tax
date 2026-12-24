@@ -40,7 +40,8 @@ def compare_loaded_company(
               WHEN 'receipt' THEN '기타입금' WHEN 'payment' THEN '기타출금'
               ELSE json_extract(body,'$.direction') END, count(*),
               coalesce(sum(json_extract(body,'$.gross')),0)
-            FROM objects WHERE kind='transaction' GROUP BY 1
+            FROM objects WHERE kind='transaction'
+              AND json_extract(body,'$.state') IS NOT 'CANCELLED' GROUP BY 1
             """
         ).fetchall()
         journals = con.execute("SELECT count(*) FROM objects WHERE kind='journal'").fetchone()[0]

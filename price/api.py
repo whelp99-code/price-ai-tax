@@ -327,9 +327,9 @@ def create_app(
         return svc.object_history(a, company, names[collection], ident)
 
     @app.get(prefix + "/{collection}")
-    def list_collection(company: str, collection: str, a: Actor = Depends(actor)):
+    def list_collection(company: str, collection: str, a: Actor = Depends(actor), include_cancelled: bool = False):
         if collection not in names: raise DomainError("NOT_FOUND", "목록이 없습니다.", 404)
-        return svc.list_objects(a, company, names[collection])
+        return svc.list_objects(a, company, names[collection], include_cancelled=include_cancelled)
 
     @app.get(prefix + "/{collection}/{ident}")
     def get_collection(company: str, collection: str, ident: str, a: Actor = Depends(actor)):
