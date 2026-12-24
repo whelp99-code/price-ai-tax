@@ -90,7 +90,17 @@ class Database:
         return self.unpack(c.execute("SELECT * FROM objects WHERE company_id=? AND kind=? AND id=?", (company, kind, ident)).fetchone())
 
     def list(self, c, company: str, kind: str) -> list[dict]:
-        return [self.unpack(r) for r in c.execute("SELECT * FROM objects WHERE company_id=? AND kind=? ORDER BY created_at,id", (company, kind))]
+        rows = [self.unpack(r) for r in c.execute("SELECT * FROM objects WHERE company_id=? AND kind=? ORDER BY created_at,id", (company, kind))]
+        # Keep cancelled originals addressable by ID and history, outside working lists.
+        if kind == "transaction":
+            return [row for row in rows if row.get("state") != "CANCELLED"]
+        return rows
+
+    def active_transaction(self, c, company, ident):
+        tx = self.get(c, company, "transaction", ident)
+        if tx.get("state") == "CANCELLED":
+            raise DomainError("TRANSACTION_CANCELLED", "취소된 거래입니다.")
+        return tx
 
     def create(self, c, company: str, kind: str, data: dict, ident: str | None = None) -> dict:
         ident, ts = ident or uid(kind), now()
@@ -98,6 +108,8 @@ class Database:
         return self.get(c, company, kind, ident)
 
     def replace(self, c, company: str, kind: str, ident: str, data: dict, expected: int) -> dict:
+        if kind == "transaction":
+            self.active_transaction(c, company, ident)
         cur = c.execute("UPDATE objects SET body=?,revision=revision+1,updated_at=? WHERE company_id=? AND kind=? AND id=? AND revision=?", (canonical(payload(data)), now(), company, kind, ident, expected))
         if cur.rowcount != 1:
             raise DomainError("STALE_VERSION", "다른 작업이 변경했습니다. 새로고침 후 다시 확인하세요.")

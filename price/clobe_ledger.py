@@ -189,8 +189,13 @@ def pending_count(db: Database, company: str, plans: Iterable[ClobePlan]) -> int
 
 
 def cancelled_after_recording(db: Database, company: str, plan: ClobePlan) -> list[dict[str, Any]]:
-    """Cancelled invoices an earlier import already put in the ledger. A person has to reverse them there."""
-    imported = _imported(db, company)
+    """Only active imports still need cancellation or reversal."""
+    with db.connect() as c:
+        imported = {row["external_id"] for row in c.execute(
+            "SELECT x.external_id FROM external_ids x JOIN objects o "
+            "ON o.company_id=x.company_id AND o.id=x.object_id AND o.kind='transaction' "
+            "WHERE x.company_id=? AND x.namespace=? AND json_extract(o.body,'$.state') IS NOT 'CANCELLED'",
+            (company, NS_CLOBE))}
     return [
         {**item, "reason": "cancelled after it was recorded"} for item in plan.skipped
         if f"clobe-invoice:{item['id']}" in imported

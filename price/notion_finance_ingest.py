@@ -58,7 +58,9 @@ def _same_business(body: Mapping[str, Any], draft: TransactionInput) -> bool:
     return current == draft.model_dump(mode="json")
 
 
-def _journal_blocks(c, company: str, object_id: str) -> bool:
+def _draft_block_reason(db: Database, c, company: str, object_id: str) -> str | None:
+    if db.get(c, company, "transaction", object_id).get("state") == "CANCELLED":
+        return "transaction cancelled; draft not overwritten"
     row = c.execute(
         """SELECT 1 FROM objects
            WHERE company_id=? AND kind='journal'
@@ -66,7 +68,7 @@ def _journal_blocks(c, company: str, object_id: str) -> bool:
              AND json_extract(body,'$.state')!='SUPERSEDED'""",
         (company, object_id),
     ).fetchone()
-    return row is not None
+    return "journal exists; draft not overwritten" if row is not None else None
 
 
 def _allocated(db: Database, c, company: str, object_id: str) -> bool:
@@ -269,7 +271,7 @@ def apply_drafts(
         hold(item, item.reason, edited, "")
         with db.connect() as c:
             existing_id = _page_object(c, company, f"notion-page:{item.page_id}")
-            blocked = existing_id is not None and _journal_blocks(c, company, existing_id)
+            blocked = _draft_block_reason(db, c, company, existing_id) if existing_id else None
         if existing_id and not blocked:
             _stamp_provenance(db, company, existing_id, {"page_id": item.page_id, "last_edited_time": edited})
 
@@ -283,7 +285,12 @@ def apply_drafts(
             owner = _approval_owner(c, company, approval) if approval else None
             stored = _stored_amounts(c, company, owner) if owner else None
             twins = _clobe_twins(c, company, item) if existing_id is None else []
-            blocked = any(_journal_blocks(c, company, key) for key in (existing_id, *twins) if key)
+            blocked = None
+            for key in (existing_id, *twins):
+                if key:
+                    blocked = _draft_block_reason(db, c, company, key)
+                    if blocked:
+                        break
         incoming = (item.net, item.tax, item.gross)
         if approval and owner and stored is not None and stored != incoming:
             hold(item, "amount mismatch with existing hometax-approval key", edited, approval)
@@ -302,7 +309,7 @@ def apply_drafts(
             hold(item, "hometax-approval key already used", edited, approval)
             continue
         if blocked:
-            hold(item, "journal exists; draft not overwritten", edited, approval)
+            hold(item, blocked, edited, approval)
             continue
         if existing_id is None:
             created = svc.create_transaction(actor, company, _create_draft(item.draft))
