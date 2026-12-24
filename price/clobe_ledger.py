@@ -6,6 +6,7 @@ same transaction appears in Notion later. Does not create journals.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -21,6 +22,8 @@ from .service import Service
 SOURCE = "clobe"
 WIRE_FEE = 500
 DATE_SLACK_DAYS = 3
+# Clobe writes "당초 승인번호(<id>)" or "[당초 세금계산서 승인번호 : <id without dashes>]".
+ORIGINAL_APPROVAL = re.compile(r"당초\s*(?:세금계산서\s*)?승인번호\s*[(:]\s*([0-9A-Za-z-]+)")
 TAX_CATEGORY: dict[str, Literal["standard", "exempt"]] = {"NORMAL": "standard", "TAX_FREE": "exempt"}
 
 
@@ -125,12 +128,13 @@ def plan_invoices(rows: Iterable[Mapping[str, Any]], recorded_approvals: set[str
     ]
     cancelled: set[str] = set()
     unmatched: set[str] = set()
-    for row in in_scope:
-        if row["totalAmount"] >= 0:
-            continue
+    amendments = [(row, ORIGINAL_APPROVAL.search(row.get("note") or "")) for row in in_scope if row["totalAmount"] < 0]
+    # An amendment that names its original goes first; a reissue can carry the same amount and item.
+    for row, named in sorted(amendments, key=lambda pair: pair[1] is None):
         original = next((
             item for item in in_scope
             if item["id"] not in cancelled and item["type"] == row["type"]
+            and (named is None or item["id"].replace("-", "") == named[1].replace("-", ""))
             and item["contractorRegNumber"] == row["contractorRegNumber"]
             and item["supplierRegNumber"] == row["supplierRegNumber"]
             and item["totalAmount"] == -row["totalAmount"] and item["repItems"] == row["repItems"]
