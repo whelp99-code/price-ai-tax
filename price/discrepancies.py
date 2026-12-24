@@ -168,7 +168,9 @@ class Discrepancies:
         ).fetchone()
         if row is None:
             return None
-        return self.db.unpack(row)
+        saved = self.db.unpack(row)
+        # A cancelled row is no longer the amount the ledger holds for this page.
+        return None if saved.get("state") == "CANCELLED" else saved
 
     def _quarantine_item(self, c, company: str, row: dict[str, object]) -> InboxItem:
         page_id = revision_text(row.get("page_id"))

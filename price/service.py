@@ -124,7 +124,7 @@ class Service:
         if old:
             if old["body_hash"] != h:
                 raise DomainError("EXTERNAL_ID_CONFLICT", "같은 외부 ID에 다른 내용이 있습니다. 수정 거래를 별도 확인하세요.")
-            return {**self.db.get(c, company, "transaction", old["object_id"]), "deduplicated": True}
+            return {**self.db.active_transaction(c, company, old["object_id"]), "deduplicated": True}
         self._locked(c, company, values["event_date"])
         rec = self.db.create(c, company, "transaction", {**values, "source_hash": h, "author": actor.id})
         c.execute("INSERT INTO external_ids VALUES(?,?,?,?,?)", (company, namespace, values["external_id"], h, rec["id"]))
@@ -187,11 +187,11 @@ class Service:
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
             tx = self.db.get(c, company, "transaction", ident)
-            self._locked(c, company, tx["event_date"])
             if tx.get("state") == "CANCELLED":
                 if tx["cancel_reason"] == reason and expected_revision in (tx["revision"] - 1, tx["revision"]):
                     return tx
                 raise DomainError("TRANSACTION_CANCELLED", "이미 취소된 거래입니다.")
+            self._locked(c, company, tx["event_date"])
             if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
                 raise DomainError("POSTED_TRANSACTION", "확정 전표는 역분개로 정정하세요.")
             if any(ident in (a["bank_id"], a["invoice_id"]) for a in self.db.list(c, company, "allocation")):

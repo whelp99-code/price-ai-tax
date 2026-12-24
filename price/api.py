@@ -316,7 +316,7 @@ def create_app(
             svc.auth.guard(c, a, company)
             db.audit(c, company, a.id, "workspace.exported", company)
             data = {"schema": "price.review-export/1", "company": company, "generated_at": now(), "official_form": False,
-                    "objects": {k: db.list(c, company, k) for k in sorted(PUBLIC_KINDS)}, "audit_integrity": db.verify_audit(c, company)}
+                    "objects": {k: db.list(c, company, k, include_cancelled=True) for k in sorted(PUBLIC_KINDS)}, "audit_integrity": db.verify_audit(c, company)}
         return Response(json.dumps(data, ensure_ascii=False, indent=2), media_type="application/json", headers={"Content-Disposition": "attachment; filename=price-review-export.json"})
 
     names = {"transactions": "transaction", "cases": "case", "journals": "journal", "periods": "period", "allocations": "allocation", "authorities": "authority", "calculations": "calculation", "filings": "filing", "payments": "payment", "consultations": "consultation", "agent-runs": "agent_run", "submissions": "submission"}

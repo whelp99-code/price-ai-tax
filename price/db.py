@@ -89,10 +89,10 @@ class Database:
     def get(self, c, company: str, kind: str, ident: str) -> dict:
         return self.unpack(c.execute("SELECT * FROM objects WHERE company_id=? AND kind=? AND id=?", (company, kind, ident)).fetchone())
 
-    def list(self, c, company: str, kind: str) -> list[dict]:
+    def list(self, c, company: str, kind: str, include_cancelled: bool = False) -> list[dict]:
         rows = [self.unpack(r) for r in c.execute("SELECT * FROM objects WHERE company_id=? AND kind=? ORDER BY created_at,id", (company, kind))]
         # Keep cancelled originals addressable by ID and history, outside working lists.
-        if kind == "transaction":
+        if kind == "transaction" and not include_cancelled:
             return [row for row in rows if row.get("state") != "CANCELLED"]
         return rows
 
