@@ -199,6 +199,26 @@ def test_two_equal_clobe_rows_are_not_guessed(ledger):
     assert json.dumps(result["quarantine"]).count("more than one clobe draft") == 1
 
 
+@pytest.mark.parametrize("has_active", [True, False])
+def test_cancelled_clobe_match_does_not_hide_active_draft_or_get_recreated(ledger, has_active):
+    db, company, actor = ledger
+    rows = [_tx(1, "2026-11-20T10:00:00", 90000, out=10000)]
+    if has_active:
+        rows.append(_tx(2, "2026-11-20T11:00:00", 80000, out=10000))
+    apply_plan(db, actor, company, (plan_bank(rows, [], AFTER, []),))
+    tx = _bodies(ledger)[0]
+    Service(db).cancel_transaction(actor, company, tx["id"], tx["revision"], "취소")
+    result = _ingest(ledger, [
+        _notion("bank", "기타출금", 10000, "거래처 | 2026-11-20", "2026-11-20"),
+        _notion("other", "기타출금", 5000, "다른곳 | 2026-11-21", "2026-11-21"),
+    ])
+    assert result["inserted"] == 1
+    assert (result["adopted"], result["quarantined"]) == ((1, 0) if has_active else (0, 1))
+    with db.connect() as c:
+        assert db.get(c, company, "transaction", tx["id"])["state"] == "CANCELLED"
+    assert sorted(item["gross"] for item in _bodies(ledger)) == ([5000, 10000] if has_active else [5000])
+
+
 def test_no_decisions_keeps_the_previous_mapping():
     row = _notion("a", "기타출금", 5000, "거래처 | 2026-06-13", "2026-06-13")
     mapped = map_snapshot([row]).loaded[0]
