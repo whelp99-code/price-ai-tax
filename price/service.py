@@ -180,10 +180,33 @@ class Service:
                 if record.get("transaction_id") == tx_id and record.get("state") not in ("POSTED", "CLOSED", "SUPERSEDED"):
                     self.db.replace(c, company, kind, record["id"], {**record, "state": "SUPERSEDED"}, record["revision"])
 
+    def cancel_transaction(self, actor, company, ident, expected_revision, reason):
+        reason = reason.strip()
+        if not reason:
+            raise DomainError("REASON_REQUIRED", "취소 사유를 입력하세요.", 422)
+        with self.db.transaction() as c:
+            self.auth.guard(c, actor, company, WRITERS)
+            tx = self.db.get(c, company, "transaction", ident)
+            self._locked(c, company, tx["event_date"])
+            if tx.get("state") == "CANCELLED":
+                if tx["cancel_reason"] == reason and expected_revision in (tx["revision"] - 1, tx["revision"]):
+                    return tx
+                raise DomainError("TRANSACTION_CANCELLED", "이미 취소된 거래입니다.")
+            if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+                raise DomainError("POSTED_TRANSACTION", "확정 전표는 역분개로 정정하세요.")
+            if any(ident in (a["bank_id"], a["invoice_id"]) for a in self.db.list(c, company, "allocation")):
+                raise DomainError("ALLOCATED_TRANSACTION", "입출금 배분이 연결된 거래는 취소할 수 없습니다.")
+            changed = self.db.replace(c, company, "transaction", ident,
+                                      {**tx, "state": "CANCELLED", "cancel_reason": reason}, expected_revision)
+            self._supersede(c, company, ident)
+            self.db.audit(c, company, actor.id, "transaction.cancelled", ident,
+                          {"reason": reason, "revision": changed["revision"]})
+            return changed
+
     def update_facts(self, actor, company, ident, data: FactsInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
-            rec = self.db.get(c, company, "transaction", ident)
+            rec = self.db.active_transaction(c, company, ident)
             self._locked(c, company, rec["event_date"])
             if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
                 raise DomainError("POSTED_FACTS_IMMUTABLE", "확정 거래는 덮어쓸 수 없습니다. 정정 사건과 역분개로 처리하세요.")
@@ -222,7 +245,7 @@ class Service:
     def link_evidence_candidate(self, actor, company, ident, data: EvidenceCandidateLinkInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
-            rec = self.db.get(c, company, "transaction", ident)
+            rec = self.db.active_transaction(c, company, ident)
             self._locked(c, company, rec["event_date"])
             self._evidence_check(c, company, [data.evidence_id])
             if data.evidence_id in rec.get("evidence_ids", []):
@@ -240,7 +263,7 @@ class Service:
     def confirm_evidence_link(self, actor, company, ident, evidence_id, data: EvidenceLinkConfirmInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, ("owner",))
-            rec = self.db.get(c, company, "transaction", ident)
+            rec = self.db.active_transaction(c, company, ident)
             self._locked(c, company, rec["event_date"])
             links = [dict(item) for item in rec.get("evidence_links") or []]
             found = next((item for item in links if item["evidence_id"] == evidence_id), None)
@@ -260,7 +283,7 @@ class Service:
     def unlink_evidence_candidate(self, actor, company, ident, evidence_id, data: EvidenceLinkUnlinkInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
-            rec = self.db.get(c, company, "transaction", ident)
+            rec = self.db.active_transaction(c, company, ident)
             self._locked(c, company, rec["event_date"])
             links = [dict(item) for item in rec.get("evidence_links") or []]
             found = next((item for item in links if item["evidence_id"] == evidence_id), None)
@@ -293,7 +316,7 @@ class Service:
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
             values = data.model_dump(mode="json")
-            tx = self.db.get(c, company, "transaction", data.transaction_id) if data.transaction_id else None
+            tx = self.db.active_transaction(c, company, data.transaction_id) if data.transaction_id else None
             if tx and (tx["event_date"] != values["event_date"] or tx["currency"] != "KRW"):
                 raise DomainError("JOURNAL_SOURCE_MISMATCH", "거래의 날짜·통화와 전표가 맞지 않습니다.")
             return self._new_journal(c, actor, company, values, transaction=tx)
@@ -307,7 +330,7 @@ class Service:
         self._evidence_check(c, company, j["evidence_ids"], required=True)
         validate_lines(j["lines"])
         if j.get("transaction_id"):
-            tx = self.db.get(c, company, "transaction", j["transaction_id"])
+            tx = self.db.active_transaction(c, company, j["transaction_id"])
             if tx["revision"] != j["transaction_revision"]:
                 raise DomainError("SOURCE_CHANGED", "원거래가 변경되어 재검토가 필요합니다.")
             if tx["currency"] != "KRW" or tx["related_party"] or tx["use_type"] in ("asset", "other"):
@@ -335,7 +358,7 @@ class Service:
         # Preserve human origin even when a worker generated the proposal.
         contributors = {journal["author"]}
         if journal.get("transaction_id"):
-            tx = self.db.get(c, company, "transaction", journal["transaction_id"])
+            tx = self.db.active_transaction(c, company, journal["transaction_id"])
             contributors.add(tx["author"])
             contributors.update(row[0] for row in c.execute(
                 "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded')",
@@ -424,7 +447,7 @@ class Service:
     def analyze(self, actor, company, ident, expected_revision=None):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, ("worker",) if actor.worker else WRITERS)
-            tx = self.db.get(c, company, "transaction", ident)
+            tx = self.db.active_transaction(c, company, ident)
             if expected_revision is not None and tx["revision"] != expected_revision:
                 raise DomainError("STALE_JOB", "작업 등록 후 거래가 변경되었습니다.")
             for case in self.db.list(c, company, "case"):
@@ -444,8 +467,8 @@ class Service:
     def allocate(self, actor, company, data: AllocationInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
-            bank = self.db.get(c, company, "transaction", data.bank_id)
-            invoice = self.db.get(c, company, "transaction", data.invoice_id)
+            bank = self.db.active_transaction(c, company, data.bank_id)
+            invoice = self.db.active_transaction(c, company, data.invoice_id)
             self._locked(c, company, bank["event_date"])
             if bank["kind"] != "bank" or invoice["kind"] != "invoice" or (bank["direction"], invoice["direction"]) not in (("receipt", "sale"), ("payment", "purchase")) or bank["currency"] != invoice["currency"]:
                 raise DomainError("ALLOCATION_MISMATCH", "은행·청구 거래의 종류/방향/통화가 맞지 않습니다.")
@@ -466,7 +489,7 @@ class Service:
         """Set aside the transfer fee the bank withdrew together with a payment, so the rest can be allocated to invoices."""
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
-            bank = self.db.get(c, company, "transaction", ident)
+            bank = self.db.active_transaction(c, company, ident)
             self._locked(c, company, bank["event_date"])
             if bank["kind"] != "bank" or bank["direction"] != "payment" or bank["currency"] != "KRW":
                 raise DomainError("BANK_FEE_MISMATCH", "송금 수수료는 원화 출금 거래에만 기록합니다.")

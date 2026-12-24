@@ -154,6 +154,11 @@ def test_invoice_cancelled_after_recording_is_reported(ledger):
     later = plan_invoices([_invoice("A-1", 1100), _invoice("A-2", -1100)], set(), AFTER)
     assert later.drafts == []
     assert [(item["id"], item["gross"]) for item in cancelled_after_recording(db, company, later)] == [("A-1", 1100)]
+    svc = Service(db)
+    tx, = svc.list_objects(actor, company, "transaction")
+    svc.cancel_transaction(actor, company, tx["id"], tx["revision"], "수정계산서")
+    assert apply_plan(db, actor, company, (first,)) == {"created": 0, "unchanged": 1}
+    assert cancelled_after_recording(db, company, later) == []
 
 
 def test_reimport_changes_nothing_and_notion_adopts_the_clobe_rows(ledger):

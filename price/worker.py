@@ -19,7 +19,7 @@ class Queue:
     def enqueue(self, actor, company, ident):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
-            tx = self.db.get(c, company, "transaction", ident)
+            tx = self.db.active_transaction(c, company, ident)
             row = c.execute("SELECT * FROM jobs WHERE company_id=? AND transaction_id=? AND input_revision=?", (company, ident, tx["revision"])).fetchone()
             if row: return dict(row)
             job = uid("job")

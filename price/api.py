@@ -213,6 +213,10 @@ def create_app(
     @app.post(prefix + "/imports/csv")
     def csv_import(company: str, data: CSVInput, a: Actor = Depends(actor)): return svc.import_csv(a, company, data.csv_text)
 
+    @app.post(prefix + "/transactions/{ident}/cancel")
+    def cancel_transaction(company: str, ident: str, data: RevisionInput, a: Actor = Depends(actor)):
+        return svc.cancel_transaction(a, company, ident, data.expected_revision, data.reason)
+
     @app.post(prefix + "/transactions/{ident}/facts")
     def facts(company: str, ident: str, data: FactsInput, a: Actor = Depends(actor)): return svc.update_facts(a, company, ident, data)
 
