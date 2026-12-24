@@ -24,12 +24,12 @@ class Service:
     def __init__(self, db: Database, advisor: Advisor | None = None):
         self.db, self.auth, self.advisor = db, Auth(db), advisor or Advisor()
 
-    def list_objects(self, actor, company, kind):
+    def list_objects(self, actor, company, kind, *, include_cancelled=False):
         if kind not in PUBLIC_KINDS:
             raise DomainError("NOT_FOUND", "지원하지 않는 목록입니다.", 404)
         with self.db.connect() as c:
             self.auth.guard(c, actor, company)
-            return self.db.list(c, company, kind)
+            return self.db.list(c, company, kind, include_cancelled=include_cancelled)
 
     def get_object(self, actor, company, kind, ident):
         if kind not in PUBLIC_KINDS:
@@ -180,6 +180,14 @@ class Service:
                 if record.get("transaction_id") == tx_id and record.get("state") not in ("POSTED", "CLOSED", "SUPERSEDED"):
                     self.db.replace(c, company, kind, record["id"], {**record, "state": "SUPERSEDED"}, record["revision"])
 
+    def check_cancellable(self, c, company, tx):
+        """Shared by read-only import previews and the locked write transaction."""
+        self._locked(c, company, tx["event_date"])
+        if any(j.get("transaction_id") == tx["id"] and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+            raise DomainError("POSTED_TRANSACTION", "확정 전표는 역분개로 정정하세요.")
+        if any(tx["id"] in (a["bank_id"], a["invoice_id"]) for a in self.db.list(c, company, "allocation")):
+            raise DomainError("ALLOCATED_TRANSACTION", "입출금 배분이 연결된 거래는 취소할 수 없습니다.")
+
     def cancel_transaction(self, actor, company, ident, expected_revision, reason):
         reason = reason.strip()
         if not reason:
@@ -191,13 +199,10 @@ class Service:
                 if tx["cancel_reason"] == reason and expected_revision in (tx["revision"] - 1, tx["revision"]):
                     return tx
                 raise DomainError("TRANSACTION_CANCELLED", "이미 취소된 거래입니다.")
-            self._locked(c, company, tx["event_date"])
-            if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
-                raise DomainError("POSTED_TRANSACTION", "확정 전표는 역분개로 정정하세요.")
-            if any(ident in (a["bank_id"], a["invoice_id"]) for a in self.db.list(c, company, "allocation")):
-                raise DomainError("ALLOCATED_TRANSACTION", "입출금 배분이 연결된 거래는 취소할 수 없습니다.")
+            self.check_cancellable(c, company, tx)
             changed = self.db.replace(c, company, "transaction", ident,
-                                      {**tx, "state": "CANCELLED", "cancel_reason": reason}, expected_revision)
+                                      {**tx, "state": "CANCELLED", "cancel_reason": reason,
+                                       "cancelled_by": actor.id, "cancelled_at": now()}, expected_revision)
             self._supersede(c, company, ident)
             self.db.audit(c, company, actor.id, "transaction.cancelled", ident,
                           {"reason": reason, "revision": changed["revision"]})

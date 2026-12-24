@@ -13,7 +13,7 @@ from datetime import date
 from typing import Any, Literal
 
 from .auth import Actor
-from .db import Database, digest
+from .db import Database, DomainError, digest
 from .models import TransactionInput
 from .notion_finance_ingest import NS_APPROVAL, NS_CLOBE, _link_approval
 from .owner_decisions import ADVANCE_PURPOSE, OwnerDecision, find_decision
@@ -40,6 +40,7 @@ class ClobePlan:
     drafts: list[tuple[TransactionInput, str | None]] = field(default_factory=list)
     skipped: list[dict[str, Any]] = field(default_factory=list)
     conflicts: list[dict[str, Any]] = field(default_factory=list)
+    named_originals: dict[str, tuple[int, int, str]] = field(default_factory=dict)
 
 
 def _won(value: Any) -> int:
@@ -143,6 +144,12 @@ def plan_invoices(rows: Iterable[Mapping[str, Any]], recorded_approvals: set[str
             unmatched.add(row["id"])
             plan.conflicts.append({"id": row["id"], "gross": _won(row["totalAmount"]), "reason": "amendment has no original in this window"})
             continue
+        if (named and len(ORIGINAL_APPROVAL.findall(row["note"])) == 1
+                and all(original[k] == -row[k] for k in ("supplyValue", "taxAmount"))):
+            plan.named_originals[original["id"]] = (
+                _won(original["supplyValue"]), _won(original["taxAmount"]),
+                "sale" if original["type"] == "SALES" else "purchase",
+            )
         cancelled |= {row["id"], original["id"]}
     for row in in_scope:
         if row["id"] in unmatched:
@@ -192,22 +199,53 @@ def pending_count(db: Database, company: str, plans: Iterable[ClobePlan]) -> int
 def cancelled_after_recording(db: Database, company: str, plan: ClobePlan) -> list[dict[str, Any]]:
     """Only active imports still need cancellation or reversal."""
     with db.connect() as c:
-        imported = {row["external_id"] for row in c.execute(
-            "SELECT x.external_id FROM external_ids x JOIN objects o "
+        imported = {row["external_id"]: row["object_id"] for row in c.execute(
+            "SELECT x.external_id,x.object_id FROM external_ids x JOIN objects o "
             "ON o.company_id=x.company_id AND o.id=x.object_id AND o.kind='transaction' "
             "WHERE x.company_id=? AND x.namespace=? AND json_extract(o.body,'$.state') IS NOT 'CANCELLED'",
             (company, NS_CLOBE))}
-    return [
-        {**item, "reason": "cancelled after it was recorded"} for item in plan.skipped
-        if f"clobe-invoice:{item['id']}" in imported
-    ]
+        svc = Service(db)
+        results = []
+        for item in plan.skipped:
+            ident = imported.get(f"clobe-invoice:{item['id']}")
+            if not ident:
+                continue
+            tx = db.get(c, company, "transaction", ident)
+            entry = {**item, "reason": "cancelled after it was recorded"}
+            if (tx["source"] == SOURCE and tx["kind"] == "invoice" and tx["gross"] == item["gross"]
+                    and plan.named_originals.get(item["id"]) == (tx["net"], tx["tax"], tx["direction"])):
+                try:
+                    svc.check_cancellable(c, company, tx)
+                except DomainError as error:
+                    entry["reason"] = error.code
+                else:
+                    entry.update(transaction_id=ident, expected_revision=tx["revision"])
+            results.append(entry)
+        return results
 
 
 def apply_plan(db: Database, actor: Actor, company: str, plans: Iterable[ClobePlan]) -> dict[str, int]:
     svc = Service(db)
     imported = _imported(db, company)
-    created = unchanged = 0
+    created = unchanged = voided = 0
+    has_pairs = False
     for plan in plans:
+        if plan.skipped:
+            has_pairs = True
+            for item in cancelled_after_recording(db, company, plan):
+                if "transaction_id" not in item:
+                    plan.conflicts.append(item)
+                    continue
+                try:
+                    svc.cancel_transaction(actor, company, item["transaction_id"], item["expected_revision"],
+                                           f"클로브 수정계산서 · 당초 승인번호 {item['id']}")
+                except DomainError as error:
+                    if error.code not in {"PERIOD_LOCKED", "BEFORE_OPENING_DATE", "POSTED_TRANSACTION",
+                                          "ALLOCATED_TRANSACTION", "STALE_VERSION", "NOT_FOUND", "TRANSACTION_CANCELLED"}:
+                        raise
+                    plan.conflicts.append({**item, "reason": error.code})
+                else:
+                    voided += 1
         for draft, approval in plan.drafts:
             if draft.external_id in imported:
                 unchanged += 1
@@ -216,4 +254,7 @@ def apply_plan(db: Database, actor: Actor, company: str, plans: Iterable[ClobePl
             if approval:
                 _link_approval(db, company, approval, str(row["id"]), digest(draft.model_dump(mode="json")))
             created += 1
-    return {"created": created, "unchanged": unchanged}
+    counts = {"created": created, "unchanged": unchanged}
+    if has_pairs:
+        counts["voided"] = voided
+    return counts
