@@ -167,7 +167,8 @@ def ledger_state(db: Database, company: str) -> tuple[list[Recorded], set[str]]:
         keys = c.execute(
             "SELECT namespace, external_id, object_id FROM external_ids WHERE company_id=? AND namespace IN (?,?)",
             (company, NS_CLOBE, NS_APPROVAL)).fetchall()
-        rows = db.list(c, company, "transaction")
+        # A cancelled row was still recorded once; without it Clobe would add the same movement again.
+        rows = db.list(c, company, "transaction", include_cancelled=True)
     clobe = {row["object_id"] for row in keys if row["namespace"] == NS_CLOBE}
     approvals = {row["external_id"] for row in keys if row["namespace"] == NS_APPROVAL and row["object_id"] not in clobe}
     recorded = [
