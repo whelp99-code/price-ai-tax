@@ -116,12 +116,17 @@ def _clobe_twins(c, company: str, item: Mapped) -> list[str]:
     if item.kind == "invoice":
         owner = _approval_owner(c, company, item.approval) if item.approval else None
         return [row["id"] for row in rows if row["id"] == owner]
-    gaps = {
-        row["id"]: abs((date.fromisoformat(json.loads(row["body"])["event_date"]) - item.draft.event_date).days)
-        for row in rows
-    }
+    active, cancelled = {}, {}
+    for row in rows:
+        body = json.loads(row["body"])
+        gap = abs((date.fromisoformat(body["event_date"]) - item.draft.event_date).days)
+        if gap <= 3:
+            matches = cancelled if body.get("state") == "CANCELLED" else active
+            matches[row["id"]] = gap
+    # Keep cancelled-only matches for the hold check so we never recreate them.
+    gaps = active or cancelled
     closest = min(gaps.values(), default=None)
-    return [] if closest is None or closest > 3 else [key for key, gap in gaps.items() if gap == closest]
+    return [key for key, gap in gaps.items() if gap == closest]
 
 
 def _adopt(db: Database, company: str, object_id: str, draft: TransactionInput) -> None:
