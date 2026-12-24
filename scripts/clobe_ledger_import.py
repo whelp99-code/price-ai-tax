@@ -51,14 +51,23 @@ def main() -> None:
         side = totals.setdefault(draft.direction, {"count": 0, "gross": 0})
         side["count"] += 1
         side["gross"] += draft.gross
+    recorded_pairs = cancelled_after_recording(db, company, invoices)
+    eligible = [item for item in recorded_pairs if "transaction_id" in item]
+    conflicts = [item for item in recorded_pairs if "transaction_id" not in item]
     result: dict[str, object] = {
         "applied": False, "planned": totals, "pending": pending_count(db, company, (bank, invoices)), "skipped": invoices.skipped,
-        "conflicts": [*invoices.conflicts, *cancelled_after_recording(db, company, invoices)],
+        "voided": 0, "planned_voids": eligible,
         "advances": [[str(draft.event_date), draft.gross] for draft, _ in bank.drafts if draft.use_type == "other"],
     }
     if args.apply:
-        result["backup"] = str(_ingest.backup_sqlite(path, args.backup_dir))
-        result.update(applied=True, **apply_plan(db, actor, company, (bank, invoices)))
+        if result["pending"] or eligible:
+            result["backup"] = str(_ingest.backup_sqlite(path, args.backup_dir))
+            result.update(apply_plan(db, actor, company, (bank, invoices)))
+            conflicts = []  # apply_plan reports the current ledger's conflicts instead.
+        else:
+            result.update(created=0, unchanged=len(bank.drafts) + len(invoices.drafts))
+        result["applied"] = True
+    result["conflicts"] = [*invoices.conflicts, *conflicts]
     print(json.dumps(result, ensure_ascii=False))
 
 
