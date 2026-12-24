@@ -465,3 +465,21 @@ def test_attachment_ref_is_stored_without_rewriting_amount(scratch):
     assert body["net"] == 1000 and body["tax"] == 100 and body["gross"] == 1100
     assert blobs == 0
     assert "secret" not in json.dumps(body["evidence_ids"])
+
+
+@pytest.mark.parametrize("gross", [1100, 2200])
+def test_cancelled_draft_does_not_interrupt_import(scratch, gross):
+    db, svc, company, actor = scratch
+    _apply(db, actor, company, [_row("old", classification="기타출금")])
+    with db.connect() as c:
+        tx, = db.list(c, company, "transaction")
+    svc.cancel_transaction(actor, company, tx["id"], tx["revision"], "취소")
+    with db.connect() as c:
+        cancelled = db.get(c, company, "transaction", tx["id"])
+    result = _apply(db, actor, company, [
+        _row("old", gross=gross, classification="기타출금", edited="2026-10-01T00:00:00.000Z"),
+        _row("new"),
+    ])
+    assert result["quarantined"] == result["inserted"] == 1
+    with db.connect() as c:
+        assert db.get(c, company, "transaction", tx["id"]) == cancelled
