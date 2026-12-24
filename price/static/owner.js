@@ -92,7 +92,24 @@ function renderHome(home, batches) {
   pending.append(element('p', '읽은 자료에서 ' + home.counts.source_cases + '개의 거래 확인 작업이 만들어졌습니다. 아직 다른 자료 연결과 회계 검증을 거치기 전입니다.','note'));
   pending.append(element('p', '기존 검증 장부의 확정 기록: ' + home.counts.posted_journals + '건. 이번 업로드의 자동기장 완료 건수와는 다릅니다.'));
   pending.append(element('p','실제 기관별 원본 양식의 검증과 최종 세목·신고 기능은 아직 인수 전입니다.','small'));
+  pending.append(button('취소된 거래 보기', showCancelledTransactions));
   if(typeof renderBusinessFacts==='function')renderBusinessFacts();
+}
+async function showCancelledTransactions() {
+  const company = state.company;
+  const rows = await request(prefix('/transactions?include_cancelled=true'));
+  if (state.company !== company) return;
+  const root = openDialog('취소된 거래');
+  for (const tx of rows.filter(row => row.state === 'CANCELLED')) {
+    const row = element('div', undefined, 'document');
+    const info = element('div');
+    info.append(element('strong', tx.counterparty),
+      element('p', `${tx.event_date} · ${tx.gross.toLocaleString('ko-KR')} ${tx.currency}`),
+      element('p', tx.cancel_reason));
+    row.append(info, element('span', '취소됨', 'pill'));
+    root.append(row);
+  }
+  if (!root.children.length) root.append(element('p', '취소된 거래가 없습니다.', 'empty'));
 }
 async function refresh() {
   if (!state.company || state.refreshing || state.uploading) return;
