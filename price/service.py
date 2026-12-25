@@ -208,6 +208,36 @@ class Service:
                           {"reason": reason, "revision": changed["revision"]})
             return changed
 
+    def correct_event_date(self, actor, company, ident, expected_revision, approval):
+        from .notion_finance_ingest import NS_APPROVAL
+        from .notion_finance_map import approval_date
+
+        with self.db.transaction() as c:
+            self.auth.guard(c, actor, company, WRITERS)
+            tx = self.db.active_transaction(c, company, ident)
+            keys = c.execute("SELECT external_id FROM external_ids WHERE company_id=? AND namespace=? AND object_id=?",
+                             (company, NS_APPROVAL, ident)).fetchall()
+            if tx["kind"] != "invoice" or len(keys) != 1 or keys[0][0] != approval:
+                raise DomainError("APPROVAL_MISMATCH", "계산서의 승인번호가 일치하지 않습니다.")
+            new = approval_date(approval).isoformat()
+            self._locked(c, company, tx["event_date"])
+            self._locked(c, company, new)
+            if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+                raise DomainError("POSTED_TRANSACTION", "이미 확정한 거래의 날짜는 바꿀 수 없습니다.")
+            if tx["revision"] != expected_revision:
+                raise DomainError("STALE_VERSION", "거래가 변경되었습니다. 다시 확인하세요.")
+            if new == tx["event_date"]:
+                return tx
+            changed = self.db.replace(c, company, "transaction", ident, {**tx, "event_date": new}, expected_revision)
+            self._supersede(c, company, ident)
+            detail: dict[str, object] = {"old": tx["event_date"], "new": new, "approval": approval,
+                                         "revision": changed["revision"]}
+            self.db.audit(c, company, actor.id, "transaction.event_date_corrected", ident, detail)
+            # The independent approval check tracks fact editors by this action.
+            self.db.audit(c, company, actor.id, "transaction.facts_updated", ident,
+                          {"revision": changed["revision"], "reason": "승인번호 기준 날짜 정정"})
+            return changed
+
     def update_facts(self, actor, company, ident, data: FactsInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
