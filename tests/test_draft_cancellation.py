@@ -6,9 +6,47 @@ from fastapi.testclient import TestClient
 from price.api import create_app
 from price.db import DomainError
 from price.models import AllocationInput, CalculationInput
+from price.notion_finance_ingest import _link_approval
 from price.notion_sync_match import compare_loaded_company
 from price.worker import Queue
 from tests.conftest import PASSWORD, World
+
+
+def test_correct_date_preserves_origin_and_supersedes_draft(w: World) -> None:
+    tx = w.tx()
+    approval = "202608111234567890123456"
+    _link_approval(w.db, w.company, approval, str(tx["id"]), str(tx["source_hash"]))
+    w.analyze(tx)
+    fixed = w.svc.correct_event_date(w.preparer, w.company, tx["id"], 1, approval)
+    assert fixed["event_date"] == "2026-08-11" and fixed["revision"] == 2
+    assert fixed["author"] == tx["author"] and fixed["source_hash"] == tx["source_hash"]
+    with w.db.connect() as c:
+        for kind in ("journal", "case"):
+            assert [r["state"] for r in w.db.list(c, w.company, kind)] == ["SUPERSEDED"]
+        assert c.execute("SELECT actor FROM audit WHERE entity_id=? AND action='transaction.event_date_corrected'",
+                         (tx["id"],)).fetchone()[0] == w.preparer.id
+        assert w.db.verify_audit(c, w.company)["valid"]
+
+
+@pytest.mark.parametrize("block,code", [
+    ("posted", "POSTED_TRANSACTION"), ("old", "PERIOD_LOCKED"), ("new", "PERIOD_LOCKED"),
+    ("stale", "STALE_VERSION"), ("other", "APPROVAL_MISMATCH"), ("viewer", "FORBIDDEN"),
+])
+def test_date_correction_refuses_unsafe_change(w: World, block: str, code: str) -> None:
+    tx = w.tx()
+    approval = "202608111234567890123456"
+    _link_approval(w.db, w.company, approval, str(tx["id"]), str(tx["source_hash"]))
+    if block == "posted":
+        w.post(tx)
+    if block in ("old", "new"):
+        day = tx["event_date"] if block == "old" else "2026-08-11"
+        with w.db.transaction() as c:
+            w.db.create(c, w.company, "period", {"start": day, "end": day, "closed": True})
+    with pytest.raises(DomainError) as error:
+        w.svc.correct_event_date(w.viewer if block == "viewer" else w.owner, w.company, tx["id"],
+                                 2 if block == "stale" else 1, "other" if block == "other" else approval)
+    assert error.value.code == code
+    assert w.svc.get_object(w.owner, w.company, "transaction", tx["id"])["event_date"] == tx["event_date"]
 
 
 def test_cancel_refusals_leave_draft_unchanged(w: World) -> None:

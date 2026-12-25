@@ -87,7 +87,7 @@ def test_matching_external_amounts_load():
 def test_approval_disagreement_and_missing_date():
     clash = map_row(_row(자연키="invoice|111111111111111111111111", 메모="홈택스 승인번호: 222222222222222222222222"))
     assert clash.held and "disagree" in clash.reason
-    undated = map_row(_row(**{"실제 처리일": None, "거래명": "날짜 없음", "자연키": "invoice|202601151234567890123456", "메모": "승인만"}))
+    undated = map_row(_row(**{"실제 처리일": None, "거래명": "날짜 없음", "자연키": "", "메모": ""}))
     assert undated.held and "date" in undated.reason
 
 
@@ -107,8 +107,19 @@ def test_invoice_tax_allows_one_won_and_holds_two() -> None:
     assert "10 percent" in low.reason and "10 percent" in high.reason
 
 def test_event_date_from_processed_field():
-    mapped = map_row(_row(**{"실제 처리일": "2026-08-13T18:58:00.000+09:00"}))
+    mapped = map_row(_row(**{"실제 처리일": "2026-08-13T18:58:00.000+09:00", "자연키": "", "메모": ""}))
     assert mapped.draft.event_date == date(2026, 8, 13)
+
+
+@pytest.mark.parametrize("classification", ["매입", "매출"])
+@pytest.mark.parametrize("processed", [None, "2026-08-13"])
+def test_approval_supplies_invoice_date(classification, processed):
+    mapped = map_row(_row(**{"구분": classification, "실제 처리일": processed, "거래명": "합성"}))
+    assert mapped.draft.event_date == date(2026, 1, 15)
+
+
+def test_invalid_approval_date_cannot_fall_back_to_processing_date():
+    assert map_row(_row(자연키="invoice|202602311234567890123456", 메모="")).held
 
 
 def test_unknown_classification():
