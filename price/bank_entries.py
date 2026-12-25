@@ -136,7 +136,7 @@ def template(rules, c, company, tx, candidate):
     amount = tx['gross']
     detail = tx.get('bank_detail', {})
     metadata = {}
-    if nature in COMMON or tx.get('bank_fee'):
+    if (nature in COMMON and nature != 'owner_related') or tx.get('bank_fee'):
         reason = {'invoice_settlement': '거래처 대금과 연결해 주세요.', 'own_transfer': '회사 계좌 사이 이체를 확인해 주세요.'}
         raise DomainError('BANK_REVIEW', reason.get(nature, '전문 검토 필요'))
     evidence = list(tx['evidence_ids'])
@@ -170,7 +170,12 @@ def template(rules, c, company, tx, candidate):
             withheld = detail.get('withheld', 0)
             debit.append(('tax_receivable', withheld))
             credit.append(('interest_income', amount + withheld))
-    rule, fingerprint = rules.select(c, company, tx, candidate)
+    try:
+        rule, fingerprint = rules.select(c, company, tx, candidate)
+    except DomainError as error:
+        if nature == 'owner_related' and error.code == 'BANK_RULE_COUNT':
+            raise DomainError('BANK_REVIEW', '전문 검토 필요') from error
+        raise
     account = rule['spec']['account']
     if metadata:
         posted = [j for j in service.db.list(c, company, 'journal') if j['state'] == 'POSTED']

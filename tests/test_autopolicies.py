@@ -279,3 +279,26 @@ def test_only_a_nature_with_one_account_may_cover_every_party(nature, account, a
     else:
         with pytest.raises(ValueError, match='상대방'):
             BankRule(**spec)
+
+
+def test_owner_money_needs_a_reviewed_rule_for_that_party_and_day(w):
+    tx = w.tx(kind='bank', direction='receipt', net=1100, tax=0, business_purpose='', use_type='other', related_party=True)
+    tx = w.svc.record_bank_nature(w.owner, w.company, tx['id'], NatureAnswer(expected_revision=1, value='owner_related'))
+    assert w.analyze(tx)['case']['state'] == 'BLOCKED_SCOPE'
+    engine = BankRules(w.svc)
+    authority = w.svc.add_authority(w.owner, w.company, AuthorityInput.model_validate(dict(
+        title='Synthetic owner loan', url='https://www.law.go.kr', effective_from='2020-01-01',
+        effective_to='2099-12-31', excerpt='Synthetic example only, not professional signoff.', kind='sample')))
+    w.svc.review_authority(w.reviewer, w.company, authority['id'], 1, 'synthetic authority')
+    spec = dict(name='synthetic', nature='owner_related', direction='receipt', party=tx['counterparty'], account='owner_loan',
+                amount_limit=1100, effective_from=tx['event_date'], effective_to=tx['event_date'], authority_ids=[authority['id']])
+    for change in (dict(party=None), dict(effective_to='2026-12-31'), dict(account='expense')):
+        with pytest.raises(ValueError):
+            BankRule(**{**spec, **change})
+    rule = engine.create(w.owner, w.company, spec)
+    case = PolicyTruthCase.model_validate(dict(event_id=tx['id'], expected_lines=[entry('cash', 'debit'), entry('owner_loan', 'credit')]))
+    engine.review(w.reviewer, w.company, rule['id'], PolicyReview(expected_revision=1, cases=[case], reason='synthetic truth'))
+    engine.activate(w.owner, w.company, rule['id'], PolicyAction(expected_revision=2, reason='trial'))
+    assert w.post(tx)['state'] == 'POSTED'
+    with w.db.connect() as c:
+        assert not [x for x in w.db.list(c, w.company, 'case') if x['state'] not in ('CLOSED', 'SUPERSEDED')]

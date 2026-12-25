@@ -372,7 +372,8 @@ class Service:
             tx = self.db.active_transaction(c, company, j["transaction_id"])
             if tx["revision"] != j["transaction_revision"]:
                 raise DomainError("SOURCE_CHANGED", "원거래가 변경되어 재검토가 필요합니다.")
-            if tx["currency"] != "KRW" or tx["related_party"] or tx["use_type"] in ("asset", "other"):
+            by_rule = tx.get("bank_nature", {}).get("value") == "owner_related"  # _assessment below demands the reviewed rule
+            if tx["currency"] != "KRW" or not by_rule and (tx["related_party"] or tx["use_type"] in ("asset", "other")):
                 raise DomainError("UNSUPPORTED_SOURCE", "이 거래는 전문 검토/지원 모듈이 필요합니다.")
             if tx["kind"] == "bank":
                 incoming = tx["direction"] == "receipt"
@@ -490,10 +491,11 @@ class Service:
     def _assessment(self, c, company, tx, *, candidate=None):
         questions, blockers, lines = [], [], []
         basis = {}
-        allocated = 0
+        allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == tx["id"]) if tx["kind"] == "bank" else 0
         if tx["currency"] != "KRW": blockers.append("외화 환산 모듈 미검증")
-        if tx["related_party"]: blockers.append("대표자·관련자 거래 전문 검토 필요")
-        if tx["use_type"] in ("asset", "other"): blockers.append("자산/비정형 거래 자동기장 범위 밖")
+        if allocated or tx.get("bank_nature", {}).get("value") != "owner_related":
+            if tx["related_party"]: blockers.append("대표자·관련자 거래 전문 검토 필요")
+            if tx["use_type"] in ("asset", "other"): blockers.append("자산/비정형 거래 자동기장 범위 밖")
         evidence = tx["evidence_ids"]
         if tx["kind"] == "invoice" and evidence:
             exports = {r[0] for r in c.execute(
@@ -506,7 +508,6 @@ class Service:
             if tx["direction"] == "purchase" and tx["tax_category"] == "standard" and tx["deductible"] is None:
                 questions.append("이 매입세액의 공제 가능 여부와 근거를 확인해 주세요.")
         else:
-            allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == tx["id"])
             if not allocated and tx.get("bank_nature"):
                 from .bank_entries import template
                 from .bank_rules import BankRules
