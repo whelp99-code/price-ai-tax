@@ -562,6 +562,8 @@ class Service:
         if allocated or tx.get("bank_nature", {}).get("value") not in ONE_DAY_ACCOUNTS:
             if tx["related_party"]: blockers.append("대표자·관련자 거래 전문 검토 필요")
             if tx["use_type"] in ("asset", "other"): blockers.append("자산/비정형 거래 자동기장 범위 밖")
+        if allocated and tx.get("bank_nature", {}).get("value") == "owner_related":
+            blockers.append("대표와 오간 돈이라고 답한 거래입니다. 계산서 대금이 맞으면 답을 먼저 고쳐 주세요.")
         evidence = tx["evidence_ids"]
         if tx["kind"] == "invoice" and evidence:
             exports = {r[0] for r in c.execute(
@@ -660,6 +662,8 @@ class Service:
             self._locked(c, company, bank["event_date"])
             if bank["kind"] != "bank" or invoice["kind"] != "invoice" or (bank["direction"], invoice["direction"]) not in (("receipt", "sale"), ("payment", "purchase")) or bank["currency"] != invoice["currency"]:
                 raise DomainError("ALLOCATION_MISMATCH", "은행·청구 거래의 종류/방향/통화가 맞지 않습니다.")
+            if bank.get("bank_nature", {}).get("value") == "owner_related":
+                raise DomainError("OWNER_MONEY", "대표와 오간 돈이라고 답한 거래입니다. 계산서 대금이 맞으면 답을 먼저 고쳐 주세요.")
             allocations = self.allocations(c, company)
             bank_total = sum(a["amount"] for a in allocations if a["bank_id"] == bank["id"])
             inv_total = self.invoice_settled(c, company, invoice["id"], allocations)

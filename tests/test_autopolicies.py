@@ -438,3 +438,28 @@ def test_a_reversed_invoice_does_not_lock_its_party(w):
     undo(w, invoice)
     activate_bank(w, tx, 'supplies_expense')
     assert w.post(tx)['state'] == 'POSTED'
+
+
+@pytest.mark.parametrize('answered_first', [True, False])
+def test_an_invoice_link_does_not_replace_the_rule_for_owner_money(w, answered_first):
+    from price.models import AllocationInput
+    invoice = w.tx()
+    w.post(invoice)
+    tx = w.tx(kind='bank', direction='receipt', net=1100, tax=0)
+    say = lambda value: w.svc.record_bank_nature(w.owner, w.company, tx['id'], NatureAnswer(value=value,
+        expected_revision=w.svc.get_object(w.owner, w.company, 'transaction', tx['id'])['revision']))
+    link = lambda: w.svc.allocate(w.owner, w.company, AllocationInput(bank_id=tx['id'], invoice_id=invoice['id'], amount=1100, reason='입금'))
+    if answered_first:
+        say('owner_related')
+        with pytest.raises(DomainError) as error:
+            link()
+        assert error.value.code == 'OWNER_MONEY'
+        say('invoice_settlement')
+        link()
+    else:
+        link()
+        say('owner_related')
+        result = w.analyze(tx)
+        assert result['journal'] is None and result['case']['state'] == 'BLOCKED_SCOPE'
+        say('invoice_settlement')
+    assert w.post(tx)['state'] == 'POSTED'
