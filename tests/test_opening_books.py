@@ -40,6 +40,13 @@ def test_original_opening_csv_is_auto_read_without_owner_mapping():
     assert result['document_kind']=='opening_balances'
 
 
+def test_accumulated_deficit_reduces_equity():
+    raw=OPENING.replace('자본금,0,10000\n'.encode(),'자본금,0,12000\n이월결손금,2000,0\n'.encode()).replace(b'11101,11101',b'13101,13101')
+    result=try_parse_opening(raw)
+    assert result['state']=='NORMALIZED',result['issues']
+    assert [(r['values']['debit'],r['values']['credit']) for r in result['records'] if r['values']['ledger_account']=='equity']==[('0','12000'),('2000','0')]
+
+
 def test_unknown_account_unbalanced_and_missing_date_not_guessed():
     for raw in [OPENING.replace('보통예금'.encode(),'알수없는계정'.encode()),OPENING.replace(b'10000,0',b'10001,0'),OPENING.replace('기준일: 2026-09-01\n'.encode(),b'')]:
         result=try_parse_opening(raw)
