@@ -182,6 +182,29 @@ def test_payment_moves_from_a_withdrawn_invoice_to_its_replacement(w):
     assert error.value.code=='OVER_ALLOCATION'
 
 
+@pytest.mark.parametrize('edit',['fee','nature'])
+def test_an_edited_bank_row_must_be_booked_again_not_restored(w,edit):
+    from price.bank_entries import NatureAnswer
+    def undo(journal):
+        j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','정정',journal['revision'])
+        for who,action in [(w.owner,'validate'),(w.reviewer,'approve'),(w.owner,'post')]:
+            j=w.svc.transition_journal(who,w.company,j['id'],action,j['revision'],'확인')
+        return j
+    invoice=w.tx(direction='purchase',deductible=True,net=10000,tax=1000,gross=11000);w.post(invoice)
+    bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500)
+    fee=lambda amount:w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=w.svc.get_object(w.owner,w.company,'transaction',bank['id'])['revision'],amount=amount,reason='수수료'))
+    link=lambda amount:w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=invoice['id'],amount=amount,reason='대금'))
+    fee(500);link(10000)
+    returned=undo(w.post(bank))
+    if edit=='fee':fee(400)
+    else:w.svc.record_bank_nature(w.owner,w.company,bank['id'],NatureAnswer(value='bank_fee',expected_revision=w.svc.get_object(w.owner,w.company,'transaction',bank['id'])['revision']))
+    with pytest.raises(DomainError) as error:undo(returned)
+    assert error.value.code=='SOURCE_CHANGED'
+    if edit=='fee':
+        link(10100)
+        assert ('commission_expense','debit',400) in [(x['account'],x['side'],x['amount']) for x in w.post(bank)['lines']]
+
+
 def test_undoing_a_reversal_restores_the_link_to_the_invoice(w):
     def undo(journal):
         j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','정정',journal['revision'])

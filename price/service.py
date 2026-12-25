@@ -456,6 +456,9 @@ class Service:
                 raise DomainError("BANK_REUSED", "그 사이 다른 거래로 장부에 반영한 자료입니다.")
             targets = {}
             if ident:
+                source = self.db.get(c, company, "transaction", ident)
+                if source["kind"] == "bank" and source["revision"] != entry["transaction_revision"]:
+                    raise DomainError("SOURCE_CHANGED", "되돌린 뒤 통장 거래의 내용이 바뀌었습니다. 새로 기록해 주세요.")
                 self._supersede(c, company, ident)
                 for a in self.db.list(c, company, "allocation"):
                     if a.get("released_by") == undone_by[entry["id"]]:
