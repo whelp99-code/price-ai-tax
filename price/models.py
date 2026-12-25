@@ -21,6 +21,10 @@ class CompanyInput(Input):
     currency: Literal["KRW"] = "KRW"
 
 
+class StepUpInput(Input):
+    password: Annotated[str, Field(min_length=1, max_length=256)]
+
+
 class LoginInput(Input):
     username: Annotated[str, Field(min_length=1, max_length=80)]
     password: Annotated[str, Field(min_length=1, max_length=256)]

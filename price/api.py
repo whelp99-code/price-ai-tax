@@ -13,20 +13,51 @@ from pydantic import ValidationError
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from .auth import Actor, SESSION_SECONDS, passwordless_login_permitted
+from .auth import Actor, SESSION_SECONDS, STEP_UP_SECONDS, passwordless_login_permitted
 from .ai import Advisor
 from .db import Database, DomainError, now, uid
 from .service import Service, WRITERS
 from .filing import Filings
 from .worker import Queue
 from . import __version__
-from .models import (LoginInput, UserInput, EvidenceInput, TransactionInput, FactsInput, JournalInput,
+from .models import (LoginInput, StepUpInput, UserInput, EvidenceInput, TransactionInput, FactsInput, JournalInput,
                      EvidenceCandidateLinkInput, EvidenceLinkConfirmInput, EvidenceLinkUnlinkInput,
                      RevisionInput, ReverseInput, PeriodInput, CoverageInput, AllocationInput, BankFeeInput, AuthorityInput,
                      CalculationInput, FilingInput, SubmitInput, PaymentInput, ConsultInput, CSVInput)
 
 if TYPE_CHECKING:
     from .integrations.bolta_pipeline_routes import BoltaRuntime
+
+COMPANY = "/api/companies/{company}"
+PLAIN_WRITES = {
+    ("POST", "/api/login"): "Start session",
+    ("POST", "/api/logout"): "Destroy session",
+    ("POST", "/api/session/step-up"): "Check current password",
+    ("PUT", COMPANY + "/uploads/{batch}/files/{file_id}/chunks/{index}"): "Upload bytes",
+    **{("POST", COMPANY + path): reason for reason, paths in {
+        "Collect source material": (
+            "/uploads", "/uploads/{batch}/complete", "/uploads/{batch}/cancel",
+            "/documents/{document}/reprocess", "/evidence", "/imports/csv",
+        ),
+        "Record factual answers only": ("/owner/onboarding", "/events/{ident}/facts"),
+        "Record transaction inputs or candidates": (
+            "/transactions", "/transactions/{ident}/facts", "/transactions/{ident}/bank-fee",
+            "/transactions/{ident}/evidence-links", "/events/{event_id}/crm-links",
+        ),
+        "Prepare proposals without posting": (
+            "/transactions/{ident}/analyze", "/transactions/{ident}/enqueue", "/worker/run",
+            "/events/refresh", "/internal-transfers/refresh", "/journals", "/policies",
+            "/opening-balances", "/book-schedules", "/inventory/receipts", "/inventory/issues",
+            "/inventory/returns", "/payment-books", "/card-books", "/compensation",
+            "/authorities", "/filings", "/vat/returns", "/vat/adjustments",
+        ),
+        "Calculate or consult only": (
+            "/calculations", "/consultations", "/compensation/calculate",
+            "/vat/input-assessment", "/vat/common-input",
+        ),
+        "Create an open period": ("/periods",),
+    }.items() for path in paths},
+}
 
 
 class BodyLimit:
@@ -113,8 +144,11 @@ def create_app(
 
     def actor(request: Request):
         a = svc.auth.session(request.cookies.get("price_session"))
-        if request.method not in ("GET", "HEAD", "OPTIONS") and not hmac.compare_digest(request.headers.get("x-csrf-token", ""), a.csrf):
-            raise DomainError("CSRF_REJECTED", "세션 확인 토큰이 맞지 않습니다.", 403)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), a.csrf):
+                raise DomainError("CSRF_REJECTED", "세션 확인 토큰이 맞지 않습니다.", 403)
+            if not a.verified and (request.method, request.scope["route"].path) not in PLAIN_WRITES:
+                raise DomainError("STEP_UP_REQUIRED", "계속하려면 비밀번호를 확인해 주세요.", 403)
         return a
 
     @app.get("/health")
@@ -150,13 +184,18 @@ def create_app(
     @app.get("/api/session")
     def session(a: Actor = Depends(actor)): return {"username": a.username, "csrf": a.csrf, "companies": svc.auth.companies(a)}
 
+    @app.post("/api/session/step-up")
+    def step_up(data: StepUpInput, a: Actor = Depends(actor)):
+        svc.auth.step_up(a, data.password)
+        return {"verified": True, "expires_in": STEP_UP_SECONDS}
+
     @app.post("/api/logout")
     def logout(request: Request, a: Actor = Depends(actor)):
         svc.auth.logout(request.cookies["price_session"])
         response = JSONResponse({"ok": True}); response.delete_cookie("price_session", path="/")
         return response
 
-    prefix = "/api/companies/{company}"
+    prefix = COMPANY
     register_upload_routes(app, svc, actor)
     from .casework_routes import register_casework_routes
     register_casework_routes(app, svc, actor)
