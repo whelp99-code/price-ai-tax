@@ -6,6 +6,7 @@ import json
 import re
 import time
 from datetime import date
+from .accounts import ONE_DAY_ACCOUNTS
 from .auth import Actor, Auth
 from .db import Database, DomainError, canonical, digest, now, payload, uid
 from .journal_lineage import reversed_entries
@@ -372,7 +373,7 @@ class Service:
             tx = self.db.active_transaction(c, company, j["transaction_id"])
             if tx["revision"] != j["transaction_revision"]:
                 raise DomainError("SOURCE_CHANGED", "원거래가 변경되어 재검토가 필요합니다.")
-            by_rule = tx.get("bank_nature", {}).get("value") == "owner_related"  # _assessment below demands the reviewed rule
+            by_rule = tx.get("bank_nature", {}).get("value") in ONE_DAY_ACCOUNTS  # _assessment below demands the reviewed rule
             if tx["currency"] != "KRW" or not by_rule and (tx["related_party"] or tx["use_type"] in ("asset", "other")):
                 raise DomainError("UNSUPPORTED_SOURCE", "이 거래는 전문 검토/지원 모듈이 필요합니다.")
             if tx["kind"] == "bank":
@@ -493,7 +494,7 @@ class Service:
         basis = {}
         allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == tx["id"]) if tx["kind"] == "bank" else 0
         if tx["currency"] != "KRW": blockers.append("외화 환산 모듈 미검증")
-        if allocated or tx.get("bank_nature", {}).get("value") != "owner_related":
+        if allocated or tx.get("bank_nature", {}).get("value") not in ONE_DAY_ACCOUNTS:
             if tx["related_party"]: blockers.append("대표자·관련자 거래 전문 검토 필요")
             if tx["use_type"] in ("asset", "other"): blockers.append("자산/비정형 거래 자동기장 범위 밖")
         evidence = tx["evidence_ids"]

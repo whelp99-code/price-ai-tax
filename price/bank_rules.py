@@ -2,7 +2,7 @@
 from datetime import date
 from typing import Annotated, Literal
 from pydantic import Field, StrictInt, model_validator
-from .accounts import AccountCode, EXPENSE_ACCOUNTS
+from .accounts import AccountCode, EXPENSE_ACCOUNTS, ONE_DAY_ACCOUNTS
 from .auth import Actor
 from .autopolicies import ReviewedRules
 from .bank_entries import PAYMENTS, RECEIPTS, group_key
@@ -31,14 +31,14 @@ class BankRule(UploadInput):
 
     @model_validator(mode='after')
     def conditions(self):
-        owner = self.nature == 'owner_related'
-        if not owner and self.nature not in (PAYMENTS if self.direction == 'payment' else RECEIPTS):
+        one_day = ONE_DAY_ACCOUNTS.get(self.nature)
+        if not one_day and self.nature not in (PAYMENTS if self.direction == 'payment' else RECEIPTS):
             raise ValueError('입출금 방향과 거래 종류를 확인하세요.')
         if not normalized_id(self.party or '') and (self.party is not None or self.nature not in {*FIXED, 'bank_fee'}):
             raise ValueError('상대방을 확인하세요.')
-        if owner and self.effective_from != self.effective_to:
-            raise ValueError('대표와 오간 돈은 하루씩 검토하세요.')
-        allowed = {'owner_loan', 'owner_advance'} if owner else {FIXED[self.nature]} if self.nature in FIXED else EXPENSE_ACCOUNTS - {
+        if one_day and self.effective_from != self.effective_to:
+            raise ValueError('이 거래는 하루씩 검토하세요.')
+        allowed = one_day or {FIXED[self.nature]} if self.nature in FIXED else EXPENSE_ACCOUNTS - {
             'payroll_expense', 'social_insurance_expense', 'depreciation_expense', 'asset_disposal_loss', 'cost_of_sales'}
         if self.account not in allowed or self.effective_from > self.effective_to:
             raise ValueError('규칙의 계정과 적용기간을 확인하세요.')

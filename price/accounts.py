@@ -34,5 +34,10 @@ ACCOUNT_INFO = {
     'tax_receivable':('환급세액 미수금','asset'),'interest_income':('이자수익','income'),
     'owner_loan':('대표자 차입금','liability'),'owner_advance':('대표자 가지급금','asset')
 }
+# Money no template can classify. A reviewer decides it for one party and one day at a time.
+ONE_DAY_ACCOUNTS = {
+    'owner_related': frozenset({'owner_loan', 'owner_advance'}),
+    'invoice_settlement': frozenset({'receivable', 'payable', 'other_receivable', 'other_payable'}),
+}
 EXPENSE_ACCOUNTS = frozenset(k for k,v in ACCOUNT_INFO.items() if v[1]=='expense')
 INCOME_ACCOUNTS = frozenset(k for k,v in ACCOUNT_INFO.items() if v[1]=='income')

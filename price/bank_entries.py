@@ -1,6 +1,7 @@
 """Bank facts are testimony. Only a reviewed rule can supply an account."""
 from typing import Annotated
 from pydantic import Field, StrictInt
+from .accounts import ONE_DAY_ACCOUNTS
 from .casework import normalized_id
 from .db import DomainError, digest, now
 from .models import Input, Money, Text
@@ -136,9 +137,10 @@ def template(rules, c, company, tx, candidate):
     amount = tx['gross']
     detail = tx.get('bank_detail', {})
     metadata = {}
-    if (nature in COMMON and nature != 'owner_related') or tx.get('bank_fee'):
-        reason = {'invoice_settlement': '거래처 대금과 연결해 주세요.', 'own_transfer': '회사 계좌 사이 이체를 확인해 주세요.'}
-        raise DomainError('BANK_REVIEW', reason.get(nature, '전문 검토 필요'))
+    review = DomainError('BANK_REVIEW', {'invoice_settlement': '거래처 대금과 연결해 주세요.',
+                         'own_transfer': '회사 계좌 사이 이체를 확인해 주세요.'}.get(nature, '전문 검토 필요'))
+    if (nature in COMMON and nature not in ONE_DAY_ACCOUNTS) or tx.get('bank_fee'):
+        raise review
     evidence = list(tx['evidence_ids'])
     if detail:
         evidence.append(detail['evidence_id'])
@@ -173,8 +175,8 @@ def template(rules, c, company, tx, candidate):
     try:
         rule, fingerprint = rules.select(c, company, tx, candidate)
     except DomainError as error:
-        if nature == 'owner_related' and error.code == 'BANK_RULE_COUNT':
-            raise DomainError('BANK_REVIEW', '전문 검토 필요') from error
+        if nature in ONE_DAY_ACCOUNTS and error.code == 'BANK_RULE_COUNT':
+            raise review from error
         raise
     account = rule['spec']['account']
     if metadata:
