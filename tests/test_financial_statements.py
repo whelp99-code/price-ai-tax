@@ -98,6 +98,16 @@ def test_monthly_close_complete_after_posted_opening_and_close(web, w):
     assert result['finished'] and result['groups'] == []
 
 
+def test_an_answered_bank_row_is_no_longer_waiting_for_the_owner(web, w):
+    from price.bank_entries import NatureAnswer
+    _, client, path = web
+    tx = w.tx(kind='bank', direction='payment', net=1100, tax=0, business_purpose='')
+    labels = lambda: {g['label']: g['who'] for g in client.get(path+'/owner/monthly-close?month=2026-09').json()['groups']}
+    assert labels()['용도를 확인할 통장 거래'] == '대표'
+    w.svc.record_bank_nature(w.owner, w.company, tx['id'], NatureAnswer(expected_revision=1, value='card_bill'))
+    assert '용도를 확인할 통장 거래' not in labels() and labels()['장부에 반영하지 않은 통장 거래'] == '외부 검토자'
+
+
 def test_handover_neutralizes_cells_and_escapes_html(web, w):
     _, client, path = web
     for prefix in '=+-@':

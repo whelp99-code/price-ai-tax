@@ -120,8 +120,10 @@ def test_reversed_payment_frees_the_invoice_until_the_reversal_is_undone(w):
     with pytest.raises(DomainError) as error:pay()
     assert error.value.code=='OVER_ALLOCATION'
     w2=w.tx(direction='purchase',deductible=True);w.post(w2);purchase=w2
-    undo(w.post(pay()))
+    returned=undo(w.post(pay()))
     assert w.post(pay())['state']=='POSTED'
+    with pytest.raises(DomainError) as error:undo(returned)
+    assert error.value.code=='OVER_ALLOCATION'
 
 
 def test_bank_fee_splits_payment_and_caps_allocation(w):

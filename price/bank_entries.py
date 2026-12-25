@@ -4,6 +4,7 @@ from pydantic import Field, StrictInt
 from .accounts import ONE_DAY_ACCOUNTS
 from .casework import normalized_id
 from .db import DomainError, digest, now
+from .journal_lineage import reversed_entries
 from .models import Input, Money, Text
 
 PAYMENTS = {
@@ -131,6 +132,11 @@ def card_bill(service, c, company, tx, ids):
     return plans[0]['basis']['card']
 
 
+def reuses(entry, journals):
+    return any((j.get('payroll_id') and j['payroll_id'] == entry.get('payroll_id'))
+               or set(j.get('bank_card_plans') or ()).intersection(entry.get('bank_card_plans') or ()) for j in journals)
+
+
 def template(rules, c, company, tx, candidate):
     service = rules.service
     nature = tx['bank_nature']['value']
@@ -180,17 +186,17 @@ def template(rules, c, company, tx, candidate):
         raise
     account = rule['spec']['account']
     if metadata:
-        posted = [j for j in service.db.list(c, company, 'journal') if j['state'] == 'POSTED']
-        if any((j.get('payroll_id') and j['payroll_id'] == metadata.get('payroll_id'))
-               or set(j.get('bank_card_plans', [])).intersection(metadata.get('bank_card_plans', [])) for j in posted):
+        journals = service.db.list(c, company, 'journal')
+        undone = reversed_entries(journals)
+        standing = [j for j in journals if j['state'] == 'POSTED' and j['id'] not in undone]
+        if reuses(metadata, standing):
             raise DomainError('BANK_REUSED', '이미 장부에 반영한 자료입니다.')
         if nature == 'card_refund':
             original = metadata['refund_of']
-            used = sum(l['amount'] for j in posted if j.get('refund_of') == original for l in j['lines'] if l['account'] == 'cash')
+            used = sum(l['amount'] for j in standing if j.get('refund_of') == original for l in j['lines'] if l['account'] == 'cash')
             if not any(j.get('transaction_id') == original and j.get('policy_id') and j['event_date'] <= tx['event_date']
-                       and j['id'] not in {x.get('reversal_of') for x in posted}
                        and any(l['account'] == account and l['side'] == 'debit' and l['amount'] >= used + amount for l in j['lines'])
-                       for j in posted) or service.db.active_transaction(c, company, original)['bank_nature']['value'] != 'debit_card':
+                       for j in standing) or service.db.active_transaction(c, company, original)['bank_nature']['value'] != 'debit_card':
                 raise DomainError('REFUND_MISMATCH', '원래 카드 결제 내역과 환불액을 확인해 주세요.')
     if tx['direction'] == 'payment':
         if not debit:

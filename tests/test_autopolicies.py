@@ -329,3 +329,51 @@ def test_reviewed_rule_names_the_expense_of_a_purchase_invoice(w):
     assert lines(tx)['expense', 'debit'] == 1000
     other = w.tx(direction='purchase', deductible=True, counterparty='다른 상점')
     assert ('expense', 'debit') in lines(other)
+
+
+@pytest.mark.parametrize('direction,account,allowed', [
+    ('receipt', 'receivable', False), ('payment', 'payable', False), ('receipt', 'payable', True), ('payment', 'receivable', True), ('payment', 'other_payable', True)])
+def test_money_an_invoice_can_explain_must_be_linked_to_it(direction, account, allowed):
+    spec = dict(name='합성', direction=direction, nature='invoice_settlement', party='합성 거래처', account=account, amount_limit=1200,
+                effective_from='2026-01-01', effective_to='2026-01-01', authority_ids=['a'])
+    if allowed:
+        assert BankRule(**spec).account == account
+    else:
+        with pytest.raises(ValueError, match='계산서'):
+            BankRule(**spec)
+
+
+def test_rule_author_cannot_approve_what_the_rule_books(w):
+    from price.models import TransactionInput
+    tx = w.svc.create_transaction(w.preparer, w.company, TransactionInput(external_id='rule-author', kind='bank', direction='payment',
+        event_date='2026-09-12', counterparty='테스트 고객', net=1100, gross=1100, evidence_ids=[w.evidence]))
+    tx = w.svc.record_bank_nature(w.preparer, w.company, tx['id'], NatureAnswer(expected_revision=1, value='bank_fee'))
+    activate_bank(w, tx, 'commission_expense')
+    j = w.svc.analyze(w.preparer, w.company, tx['id'])['journal']
+    with pytest.raises(DomainError) as error:
+        w.svc.transition_journal(w.owner, w.company, j['id'], 'approve', j['revision'])
+    assert error.value.code == 'SELF_APPROVAL'
+    assert w.svc.transition_journal(w.reviewer, w.company, j['id'], 'approve', j['revision'])['state'] == 'APPROVED'
+
+
+def undo(w, journal):
+    j = w.svc.reverse_journal(w.owner, w.company, journal['id'], '2026-09-13', '합성 정정', journal['revision'])
+    for who, action in [(w.owner, 'validate'), (w.reviewer, 'approve'), (w.owner, 'post')]:
+        j = w.svc.transition_journal(who, w.company, j['id'], action, j['revision'], '확인')
+    return j
+
+
+def test_reversed_wage_frees_the_payroll_row_and_cannot_come_back_twice(w):
+    first, second = bank(w, 'wage'), bank(w, 'wage')
+    with w.db.transaction() as c:
+        w.db.create(c, w.company, 'payroll_record', dict(paid_on=first['event_date'], person_key=first['counterparty'], gross=1300, income_tax=100,
+            local_income_tax=10, employee_insurance=90, net=1100, document_id='synthetic', validation='NORMALIZED'))
+    activate_bank(w, first, 'payroll_expense', [entry('payroll_expense', 'debit', 1300), entry('cash', 'credit', 1100),
+        entry('withholding_payable', 'credit', 100), entry('local_withholding_payable', 'credit', 10), entry('other_payable', 'credit', 90)])
+    posted = w.post(first)
+    assert w.analyze(second)['journal'] is None
+    reversal = undo(w, posted)
+    assert w.post(second)['state'] == 'POSTED'
+    with pytest.raises(DomainError) as error:
+        undo(w, reversal)
+    assert error.value.code == 'BANK_REUSED'

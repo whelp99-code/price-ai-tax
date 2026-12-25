@@ -413,7 +413,32 @@ class Service:
             contributors.update(row[0] for row in c.execute(
                 "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded','transaction.nature_answered','transaction.bank_detail_recorded')",
                 (company, tx["id"])))
+        if journal.get("bank_basis"):
+            contributors.add(self.db.get(c, company, "bank_rule", journal["policy_id"])["author"])
         return contributors
+
+    def _check_restored(self, c, company, reversal, journals):
+        """Undoing a reversal brings its entry back. Another row may have settled the same thing meanwhile."""
+        after = [{**j, "state": "POSTED"} if j["id"] == reversal["id"] else j for j in journals]
+        undone = reversed_entries(after)
+        back = reversed_entries(journals) - undone
+        standing = [j for j in after if j["state"] == "POSTED" and j["id"] not in undone]
+        allocations = self.db.list(c, company, "allocation")
+        for entry in (j for j in standing if j["id"] in back):
+            from .bank_entries import reuses
+            if reuses(entry, [j for j in standing if j["id"] != entry["id"]]):
+                raise DomainError("BANK_REUSED", "그 사이 다른 거래로 장부에 반영한 자료입니다.")
+            amounts = {}
+            for a in allocations:
+                if a["bank_id"] == entry.get("transaction_id"):
+                    amounts[a["invoice_id"]] = amounts.get(a["invoice_id"], 0) + a["amount"]
+            if entry.get("card_book_id"):
+                basis = self.db.get(c, company, "card_book", entry["card_book_id"])["basis"]
+                if basis.get("invoice_transaction_id"):
+                    amounts[basis["invoice_transaction_id"]] = basis["signed_card_debt"]
+            for invoice_id, amount in amounts.items():
+                if self.invoice_settled(c, company, invoice_id, allocations) + amount > self.db.get(c, company, "transaction", invoice_id)["gross"]:
+                    raise DomainError("OVER_ALLOCATION", "그 사이 다른 거래로 정산한 계산서입니다.")
 
     def _check_settlement(self, c, company, bank_id, journals):
         allocations = self.db.list(c, company, "allocation")
@@ -459,6 +484,8 @@ class Service:
                 if not j.get("approved_by") or j["approval_hash"] != self.journal_hash(j) or j["approval_expires"] <= time.time():
                     raise DomainError("INVALID_APPROVAL", "승인이 없거나 변경·만료되었습니다.")
                 journals = self.db.list(c, company, "journal")
+                if j.get("reversal_of"):
+                    self._check_restored(c, company, j, journals)
                 if j.get("transaction_id"):
                     self._check_settlement(c, company, j["transaction_id"], journals)
                 for other in journals:

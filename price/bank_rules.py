@@ -38,6 +38,8 @@ class BankRule(UploadInput):
             raise ValueError('입출금 방향과 거래 종류를 확인하세요.')
         if not normalized_id(self.party or '') and (self.party is not None or self.nature not in {*FIXED, 'bank_fee'}):
             raise ValueError('상대방을 확인하세요.')
+        if self.nature == 'invoice_settlement' and (self.direction, self.account) in {('receipt', 'receivable'), ('payment', 'payable')}:
+            raise ValueError('받을 돈과 줄 돈은 계산서에 연결하세요.')
         if one_day and self.effective_from != self.effective_to:
             raise ValueError('이 거래는 하루씩 검토하세요.')
         allowed = one_day or ({FIXED[self.nature]} if self.nature in FIXED else EXPENSE_ACCOUNTS - {

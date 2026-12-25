@@ -74,7 +74,7 @@ def monthly(svc, c, actor, company, month):
         if type(amount) is not int:
             amount = None
         if code == 'UNPOSTED_TRANSACTION':
-            code = 'INVOICE' if tx['kind'] == 'invoice' else 'BANK' if tx['business_purpose'] else 'BANK_PURPOSE'
+            code = 'INVOICE' if tx['kind'] == 'invoice' else 'BANK' if tx['business_purpose'] or tx.get('bank_nature') else 'BANK_PURPOSE'
         label, who, step = REASONS.get(code, (issue['message'], '외부 검토자', '원본과 해당 장부 기록을 대조하세요.'))
         group = groups.setdefault((code, currency), dict(label=label, who=who, step=step,
                                   currency=currency, count=0, amount=0))
