@@ -1,4 +1,5 @@
 from __future__ import annotations
+import json
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 from pydantic import ValidationError
@@ -36,6 +37,18 @@ def test_sources_become_economic_events_with_fact_questions(w):
     assert purchase['questions'][0]['key']=='business_use'
     assert all(not e['accounting_complete'] for e in events)
     with w.db.connect() as c:assert not w.db.list(c,w.company,'journal')
+
+
+def test_answer_audit_records_testimony_not_approval(w):
+    work=setup_sources(w)
+    event=invoice(work,w)
+    answer(work,w,event,'business_use','business')
+    with w.db.connect() as c:
+        row=c.execute("SELECT detail FROM audit WHERE action='event.fact_answered' AND entity_id=?", (event['id'],)).fetchone()
+        detail=json.loads(row[0])
+        assert detail['question']=='business_use' and detail['answer']=='business'
+        assert detail['answered_at'] and detail['session_verified'] is False
+        assert detail['accounting_approval'] is False and not w.db.list(c,w.company,'approval')
 
 
 def test_factual_answer_resumes_next_question_without_tax_input(w):

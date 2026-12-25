@@ -14,8 +14,8 @@ async function request(path, options={}) {
   const method = options.method || 'GET';
   if (!['GET','HEAD'].includes(method)) headers.set('x-csrf-token', state.csrf);
   let response;
-  try { response = await fetch(path, {...options, headers, credentials:'same-origin'}); }
-  catch (error) { if (error.name === 'AbortError') throw error; throw new Error('서버 연결을 확인해 주세요. 이미 받은 자료 조각은 유지됩니다.'); }
+  try { response = await sessionFetch(path, {...options, headers, credentials:'same-origin'}); }
+  catch (error) { if (!(error instanceof TypeError)) throw error; throw new Error('서버 연결을 확인해 주세요. 이미 받은 자료 조각은 유지됩니다.'); }
   let result; try { result = await response.json(); } catch { result = {}; }
   if (!response.ok) { if (response.status === 401 && path !== '/api/login') showLogin(); const error = new Error(result.message || ('요청을 처리하지 못했습니다. (' + response.status + ')')); error.code = result.code; throw error; }
   return result;

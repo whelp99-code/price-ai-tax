@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import warnings
 from pathlib import Path
 
 from .db import Database, DomainError, backup_database
@@ -44,6 +45,8 @@ def main() -> None:
     backup = sub.add_parser("backup"); _ = backup.add_argument("target")
     restore = sub.add_parser("restore"); _ = restore.add_argument("source"); _ = restore.add_argument("target"); _ = restore.add_argument("--sha256", required=True)
     _ = sub.add_parser("status")
+    reset = sub.add_parser("set-password")
+    _ = reset.add_argument("--username", required=True)
     disable = sub.add_parser("disable-user")
     _ = disable.add_argument("--company", required=True)
     _ = disable.add_argument("--user", required=True)
@@ -85,6 +88,16 @@ def main() -> None:
                 if getpass.getpass("비밀번호 확인: ") != password: raise DomainError("PASSWORD_MISMATCH", "비밀번호가 다릅니다.")
                 company, actor = svc.auth.bootstrap(CompanyInput(name=args.company), args.username, password)
                 print(json.dumps({"company_id": company, "username": actor.username, "demo": False}, ensure_ascii=False))
+        elif args.command == "set-password":
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                try:
+                    password = getpass.getpass("새 비밀번호(12자 이상): ")
+                    if getpass.getpass("비밀번호 확인: ") != password:
+                        raise DomainError("PASSWORD_MISMATCH", "비밀번호가 다릅니다.")
+                except getpass.GetPassWarning:
+                    raise DomainError("TTY_REQUIRED", "비밀번호를 숨길 수 있는 터미널에서 실행하세요.") from None
+            print(json.dumps({"sessions_revoked": svc.auth.set_password(args.username, password)}))
         elif args.command == "disable-user":
             token, actor = svc.auth.login(args.admin, getpass.getpass("Administrator password: "))
             try:

@@ -1,17 +1,108 @@
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from price import cli
-from price.api import create_app
+from price.api import PLAIN_WRITES, create_app
 from price.auth import Actor
 from price.db import DomainError
 from price.sql_types import read_row, row_value
 from tests.conftest import PASSWORD, World
+
+
+def test_every_write_requires_step_up_or_documented_exception(w: World) -> None:
+    app = create_app(w.db.path)
+    token, actor = w.svc.auth.login(w.owner.username, PASSWORD)
+    with TestClient(app) as client:
+        client.cookies.set("price_session", token)
+        for route in app.routes:
+            for method in (getattr(route, "methods", None) or set()) - {"GET", "HEAD", "OPTIONS"}:
+                path = getattr(route, "path", None)
+                assert isinstance(path, str)
+                if PLAIN_WRITES.get((method, path), "").strip():
+                    continue
+                url = re.sub(r"\{[^}]+\}", "1", path.replace("{company}", w.company))
+                response = client.request(method, url, headers={"x-csrf-token": actor.csrf}, json={})
+                assert response.status_code == 403 and response.json()["code"] == "STEP_UP_REQUIRED", path
+
+
+def test_passwordless_login_never_verifies_even_with_password(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRICE_LOGIN_DISABLED", "1")
+    with w.db.transaction() as c:
+        c.execute("UPDATE memberships SET role='viewer' WHERE user_id=?", (w.other_owner.id,))
+    with TestClient(create_app(w.db.path), base_url="http://127.0.0.1") as client:
+        login = client.post("/api/login", json={"username": w.owner.username, "password": PASSWORD})
+        headers = {"x-csrf-token": login.json()["csrf"]}
+        url = f"/api/companies/{w.company}/users"
+        assert client.post(url, headers=headers, json={}).json()["code"] == "STEP_UP_REQUIRED"
+        assert client.post("/api/session/step-up", headers=headers, json={"password": PASSWORD}).status_code == 200
+        assert client.post(url, headers=headers, json={}).status_code == 422
+        assert client.post("/api/logout", headers=headers, json={}).status_code == 200
+        login = client.post("/api/login", json={})
+        headers = {"x-csrf-token": login.json()["csrf"]}
+        assert client.post(url, headers=headers, json={}).json()["code"] == "STEP_UP_REQUIRED"
+
+
+def test_step_up_is_session_local_and_expires(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth = w.svc.auth
+    token, actor = auth.login(w.owner.username, PASSWORD)
+    other, _ = type(auth)(w.db).login(w.owner.username, PASSWORD)
+    monkeypatch.setattr("price.auth.time.monotonic", lambda: 100)
+    auth.step_up(actor, PASSWORD)
+    assert auth.session(token).verified and not auth.session(other).verified
+    assert not type(auth)(w.db).session(token).verified
+    monkeypatch.setattr("price.auth.time.monotonic", lambda: 700)
+    assert not auth.session(token).verified
+
+
+def test_step_up_shares_login_lockout(w: World) -> None:
+    token, actor = w.svc.auth.login(w.owner.username, PASSWORD)
+    with w.db.transaction() as c:
+        c.execute("UPDATE users SET failures=9 WHERE id=?", (actor.id,))
+    with TestClient(create_app(w.db.path)) as client:
+        client.cookies.set("price_session", token)
+        headers = {"x-csrf-token": actor.csrf}
+        response = client.post("/api/session/step-up", json={"password": "wrong"}, headers=headers)
+        assert response.status_code == 401 and response.json()["code"] == "INVALID_LOGIN"
+        assert client.post("/api/session/step-up", json={"password": PASSWORD}, headers=headers).status_code == 429
+        assert client.post("/api/login", json={"username": actor.username, "password": PASSWORD}).status_code == 429
+
+
+def test_step_up_does_not_authorize_the_author(w: World) -> None:
+    journal = w.analyze(w.tx())["journal"]
+    assert isinstance(journal, dict)
+    token, actor = w.svc.auth.login(w.owner.username, PASSWORD)
+    with TestClient(create_app(w.db.path)) as client:
+        client.cookies.set("price_session", token)
+        headers = {"x-csrf-token": actor.csrf}
+        assert client.post("/api/session/step-up", json={"password": PASSWORD}, headers=headers).status_code == 200
+        response = client.post(f"/api/companies/{w.company}/journals/{journal['id']}/approve",
+                               json={"expected_revision": journal["revision"], "reason": "독립 검토"}, headers=headers)
+        assert response.json()["code"] == "SELF_APPROVAL"
+
+
+def test_cli_password_change_revokes_and_audits(w: World, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    token, actor = w.svc.auth.login(w.owner.username, PASSWORD)
+    w.svc.auth.step_up(actor, PASSWORD)
+    replacement = "Synthetic-replacement-42"
+    monkeypatch.setattr("sys.argv", ["price", "--db", str(w.db.path), "set-password", "--username", actor.username])
+    monkeypatch.setattr("getpass.getpass", lambda prompt: replacement)
+    cli.main()
+    assert json.loads(capsys.readouterr().out) == {"sessions_revoked": 1}
+    with pytest.raises(DomainError):
+        w.svc.auth.session(token)
+    with pytest.raises(DomainError):
+        w.svc.auth.login(actor.username, PASSWORD)
+    assert w.svc.auth.login(actor.username, replacement)[1].id == actor.id
+    with w.db.connect() as c:
+        row = c.execute("SELECT detail FROM audit WHERE action='member.password_set' AND entity_id=?", (actor.id,)).fetchone()
+        assert json.loads(row[0]) == {"sessions_revoked": 1}
+        assert w.db.verify_audit(c, w.company)["valid"]
 
 
 def http_client(candidate: object) -> httpx.Client:
@@ -129,4 +220,5 @@ def test_viewer_reads_company_reports_but_cannot_write_or_read_foreign_company(w
         assert inbox.json()["items"][0]["id"] == "active-review-source-test"
         assert inbox.json()["items"][0]["freshness"] == "STALE"
         body = {"username": "revocation-test-new-user", "password": PASSWORD, "role": "viewer"}
+        assert client.post("/api/session/step-up", json={"password": PASSWORD}, headers=headers).status_code == 200
         assert client.post(f"/api/companies/{w.company}/users", json=body, headers=headers).status_code == 403
