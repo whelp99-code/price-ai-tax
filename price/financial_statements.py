@@ -1,21 +1,40 @@
 """Reconciled financial statements from the posted ledger and verified openings."""
 from __future__ import annotations
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import date
+from typing import TypedDict
 from .accounts import ACCOUNT_INFO
 from .db import DomainError,digest
 from .finance_ops import uploaded_source_blockers
 
 
+class StatementReport(TypedDict):
+    period: dict[str, str]
+    currency: str
+    balance_sheet: dict[str, int]
+    income_statement: dict[str, int]
+    cash: dict[str, int | None | dict[str, int]]
+    accounts: list[dict[str, str | int]]
+    trial_balance: dict[str, int]
+    journal_ids: list[str]
+    source_hash: str
+    blockers: list[dict[str, str | int]]
+    period_closed: bool
+    book_values_verified: bool
+    official_tax_return: bool
+    notice: str
+
+
 class FinancialStatements:
     def __init__(self,service):self.service,self.db,self.auth=service,service.db,service.auth
 
-    def build(self,actor,company,start:date,end:date):
+    def build(self,actor,company,start:date,end:date,*,snapshot=None) -> StatementReport:
         if type(start) is not date or type(end) is not date or start>end:
             raise DomainError('PERIOD_RANGE','보고 기간이 올바르지 않습니다.',422)
-        with self.db.connect() as c:
+        with (self.db.connect() if snapshot is None else nullcontext(snapshot)) as c:
             self.auth.guard(c,actor,company)
-            c.execute('BEGIN')
+            if snapshot is None:c.execute('BEGIN')
             all_journals=[j for j in self.db.list(c,company,'journal') if j['state']=='POSTED' and j['event_date']<=end.isoformat()]
             current=[j for j in all_journals if start.isoformat()<=j['event_date'] and j.get('current_period_activity') is not False]
             sums=defaultdict(int);periods=defaultdict(int);dr=cr=0
@@ -74,7 +93,7 @@ class FinancialStatements:
             return {'period':{'start':start.isoformat(),'end':end.isoformat()},'currency':'KRW',
                     'balance_sheet':{'assets':asset,'liabilities':liability,'capital':capital,'accumulated_profit_in_ledger':earned,'equity_including_profit':capital+earned,'difference':balances,'balanced':balances==0},
                     'income_statement':{'income':income,'expenses':expense,'net_profit':income-expense},
-                    'cash':{'opening':opening_cash,'received':inflow,'paid':outflow,'net_movement':inflow-outflow,'closing':ending,'opening_verified':bool(opening),'reconciles':opening_cash+inflow-outflow+internal_in-internal_out==ending if opening else None,'internal_transfers':{'received':internal_in,'paid':internal_out,'net_movement':internal_in-internal_out}},
+                    'cash':{'opening':opening_cash,'received':inflow,'paid':outflow,'net_movement':inflow-outflow,'closing':ending,'opening_verified':bool(opening),'reconciles':opening_cash+inflow-outflow+internal_in-internal_out==ending if opening_cash is not None else None,'internal_transfers':{'received':internal_in,'paid':internal_out,'net_movement':internal_in-internal_out}},
                     'accounts':items,'trial_balance':{'debit':dr,'credit':cr,'difference':dr-cr},
                     'journal_ids':[j['id'] for j in all_journals],'source_hash':digest(all_journals),
                     'blockers':blockers,'period_closed':covered,'book_values_verified':not blockers,'official_tax_return':False,

@@ -8,7 +8,7 @@ from price.uploads import Uploads
 from price.ingestion import Ingestion
 from price.db import DomainError
 from conftest import PASSWORD
-from test_source_ingestion import BANK, INVOICES, upload
+from test_source_ingestion import BANK, CARD, INVOICES, PAYROLL, upload
 
 
 @pytest.fixture
@@ -40,6 +40,34 @@ def test_owner_default_and_expert_views_coexist(web):
     assert 'app.js' in client.get('/expert').text
     assert client.get('/static/owner.js').status_code == 200
     assert client.get('/static/owner.css').status_code == 200
+
+
+def test_card_review_signed_candidates_exclude_own_upload(web, w):
+    _, client, path = web
+    w.tx(kind='bank', direction='payment', event_date='2026-09-01', counterparty='다른 가게', net=1100, tax=0)
+    w.tx(kind='bank', direction='payment', event_date='2026-09-02', counterparty='시험상점', net=1100, tax=0)
+    batch = start(client, path, CARD)
+    assert send(client, path, batch, CARD).status_code == 200
+    body = client.post(path + '/uploads/' + batch['id'] + '/complete', json={'expected_revision': batch['revision']}).json()
+    suffix = '/documents/' + body['files'][0]['document']['id'] + '/spending-review'
+    rows = client.get(path + suffix).json()['cards']
+    assert [r['status'] for r in rows] == ['AMBIGUOUS', 'NOT_FOUND']
+    assert rows[0]['candidates'][0]['kind'] == 'bank' and rows[1]['review_required']
+    assert client.get('/api/companies/' + w.other_company + suffix).status_code == 404
+
+
+def test_payroll_upload_shared_body_without_accounting_case(web, w):
+    _, client, path = web
+    upload(w, PAYROLL.encode())
+    job = Ingestion(w.svc).run_once(w.company)
+    doc = job['document_id']
+    assert job['cases'] == 0
+    result = client.get(path + '/documents/' + doc + '/spending-review').json()
+    assert result['payroll_verification'] == 'synthetic_only'
+    record, = result['payroll']
+    assert {k: v for k, v in record.items() if k not in ('id', 'revision', 'created_at', 'updated_at')} == {
+        'paid_on': '2026-01-01', 'person_key': 'EMP-A', 'gross': 200, 'income_tax': 10,
+        'local_income_tax': 1, 'employee_insurance': 20, 'net': 169, 'document_id': doc, 'validation': 'NORMALIZED'}
 
 
 def test_binary_upload_to_source_case_without_manual_transaction(web, w):
