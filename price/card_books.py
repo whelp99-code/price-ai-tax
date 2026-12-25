@@ -15,6 +15,7 @@ from .auth import Actor
 from .upload_models import UploadInput
 from .casework import Casework
 from .internal_transfers import source_contributors
+from .journal_lineage import card_instrument,reversed_entries
 
 
 class CardBookInput(UploadInput):
@@ -229,7 +230,6 @@ class CardBooks:
         with self.db.connect() as c:
             self.auth.guard(c,actor,company);c.execute('BEGIN')
             plans=self.db.list(c,company,'card_book');balances={};items=[]
-            from .journal_lineage import card_instrument
             journals={j['id']:j for j in self.db.list(c,company,'journal') if j['state']=='POSTED'}
             for journal in journals.values():
                 card=card_instrument(journal,journals)
@@ -245,7 +245,7 @@ class CardBooks:
 
 
 def invoice_card_settled(db,c,company,transaction_id):
-    reversed_ids={j['reversal_of'] for j in db.list(c,company,'journal') if j['state']=='POSTED' and j.get('reversal_of')}
+    reversed_ids=reversed_entries(db.list(c,company,'journal'))
     return sum(p['basis']['signed_card_debt'] for p in db.list(c,company,'card_book') if p['state']=='POSTED' and p['journal_id'] not in reversed_ids and p['basis'].get('invoice_transaction_id')==transaction_id and p['input']['operation'] in ('invoice_charge','cancellation'))
 
 
