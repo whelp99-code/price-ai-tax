@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
@@ -56,6 +58,110 @@ def _bodies(ledger):
     db, company, _actor = ledger
     with db.connect() as c:
         return db.list(c, company, "transaction")
+
+
+@pytest.fixture
+def correction_cli(ledger, tmp_path):
+    _ingest(ledger, [
+        _notion("first", "매출", 3300, "합성 고객", "2026-11-17", 300, "202611171111111111111111"),
+        _notion("second", "매출", 3300, "합성 프로젝트", "2026-11-18", 300),
+    ])
+    for prefix, content in [
+        ("tx", [_tx(9, "2026-11-21", 750, out=250)]),
+        ("inv-sale", []),
+        ("inv-purchase", [_invoice("202611202222222222222222", 4400)]),
+    ]:
+        (tmp_path / f"{prefix}-1.json").write_text(json.dumps(
+            dict(content=content, totalElements=len(content), hasNext=False)))
+    command = [sys.executable, "scripts/ledger_corrections.py", "--db", str(ledger[0].path),
+               "--export-dir", str(tmp_path)]
+
+    def run(decisions=None):
+        args = []
+        if decisions is not None:
+            path = tmp_path / "decisions.json"
+            path.write_text(json.dumps(decisions))
+            args = ["--apply", "--decisions", str(path), "--backup-dir", str(tmp_path / "backup")]
+        return json.loads(subprocess.check_output(command + args))
+
+    return run
+
+
+def test_bank_cli_links_original_pages_to_existing_and_new_rows_once(ledger, tmp_path):
+    import hashlib
+    db, company, actor = ledger
+    rows = [_tx(71, '2026-11-21', 900, out=100), _tx(72, '2026-11-22', 800, out=100)]
+    apply_plan(db, actor, company, [plan_bank(rows[:1], [], AFTER, [])])
+    raw = json.dumps({'content': rows}, indent=2).encode()
+    (tmp_path / 'tx-1.json').write_bytes(raw)
+    (tmp_path / 'inv-sale-1.json').write_text('{"content":[]}')
+    command = [sys.executable, 'scripts/clobe_ledger_import.py', '--db', str(db.path), '--export-dir', str(tmp_path),
+               '--after', str(AFTER), '--apply', '--backup-dir', str(tmp_path / 'backup')]
+    assert json.loads(subprocess.check_output(command))['bank_links'] == 2
+    before = _bodies(ledger)
+    second = json.loads(subprocess.check_output(command))
+    assert (second['created'], second['conflicts'], second['bank_links']) == (0, [], 0)
+    assert _bodies(ledger) == before
+    with db.connect() as c:
+        blob, = c.execute('SELECT id,content,sha256 FROM blobs')
+        assert blob['content'] == raw and blob['sha256'] == hashlib.sha256(raw).hexdigest()
+        assert [t['evidence_ids'] for t in before] == [[blob['id']], [blob['id']]]
+        assert db.verify_audit(c, company)['valid']
+    # Tomorrow's export has different bytes; rows that already carry a bank page must not move.
+    (tmp_path / 'tx-1.json').write_text(json.dumps({'content': [*rows, _tx(73, '2026-11-23', 700, out=100)]}))
+    third = json.loads(subprocess.check_output([*command[:-1], str(tmp_path / 'next-day')]))
+    assert (third['created'], third['bank_links']) == (1, 1)
+    assert [t for t in _bodies(ledger) if t['id'] in {b['id'] for b in before}] == before
+
+
+def test_correction_preview_and_import_leave_unselected_duplicate(ledger, correction_cli):
+    before = _bodies(ledger)
+    plan = correction_cli()
+    assert plan["applied"] == 0 and _bodies(ledger) == before
+    selected = {x["row"]: x["token"] for x in plan["changes"] if x["action"] == "import"}
+    assert correction_cli(selected)["applied"] == 2
+    assert correction_cli(selected)["applied"] == 0
+    assert len(_bodies(ledger)) == 4
+    assert {x["external_id"] for x in _bodies(ledger) if x["source"] == "clobe"} == set(selected)
+
+
+def test_correction_cancels_only_reviewed_row(ledger, correction_cli):
+    candidate, = [x for x in correction_cli()["changes"] if x["action"] == "duplicate"]
+    assert candidate["against"] and not candidate["source"][0]["same_day"]
+    result = correction_cli({candidate["row"]: candidate["token"]})
+    assert result["applied"] == 1 and Path(result["backup"]).is_file()
+    assert [x["external_id"] for x in _bodies(ledger)] == ["notion-page:first"]
+
+
+def test_correction_rejects_stale_decision_before_import(ledger, correction_cli):
+    before = _bodies(ledger)
+    selected = {x["row"]: x["token"] for x in correction_cli()["changes"]}
+    selected["clobe-tx:9"] = "obsolete"
+    with pytest.raises(subprocess.CalledProcessError):
+        correction_cli(selected)
+    assert _bodies(ledger) == before
+
+
+def test_correction_refuses_everything_when_a_selected_row_is_no_longer_proposed(ledger, correction_cli):
+    db, company, actor = ledger
+    selected = {x["row"]: x["token"] for x in correction_cli()["changes"]}
+    first, = [x for x in _bodies(ledger) if x["external_id"] == "notion-page:first"]
+    Service(db).cancel_transaction(actor, company, first["id"], first["revision"], "합성 취소")
+    before = _bodies(ledger)
+    with pytest.raises(subprocess.CalledProcessError):
+        correction_cli(selected)
+    assert _bodies(ledger) == before
+
+
+def test_fee_review_requires_exact_daily_multiplicity(ledger, correction_cli):
+    _ingest(ledger, [
+        _notion("paid", "기타출금", 250, "합성 결제", "2026-11-21"),
+        _notion("fee", "기타출금", 73, "합성 수수료", "2026-11-21"),
+    ])
+    fee, = [x for x in correction_cli()["changes"] if x["action"] == "fee"]
+    assert fee["old"]["gross"] == 73 and fee["source"] == [9]
+    _ingest(ledger, [_notion("again", "기타출금", 250, "별도 결제", "2026-11-21")])
+    assert not any(x["action"] == "fee" for x in correction_cli()["changes"])
 
 
 def test_owner_decisions_set_each_treatment():

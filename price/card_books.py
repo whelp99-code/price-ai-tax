@@ -15,6 +15,7 @@ from .auth import Actor
 from .upload_models import UploadInput
 from .casework import Casework
 from .internal_transfers import source_contributors
+from .journal_lineage import card_instrument,reversed_entries
 
 
 class CardBookInput(UploadInput):
@@ -138,11 +139,10 @@ class CardBooks:
             tx=self.db.get(c,company,'transaction',original['transaction_id'])
             if tx['revision']!=original.get('transaction_revision') or tx['direction']!='purchase':raise DomainError('CARD_INVOICE_CHANGED','매입 거래의 원본 버전이 달라졌습니다.')
             payable=sum(l['amount']*(1 if l['side']=='credit' else -1) for l in original['lines'] if l['account']=='payable')
-            already=sum(a['amount'] for a in self.db.list(c,company,'allocation') if a['invoice_id']==tx['id'])
-            card_used=invoice_card_settled(self.db,c,company,tx['id'])
-            if payable!=tx['gross'] or amount+already+card_used>payable:raise DomainError('CARD_INVOICE_OVERSETTLED','기존 은행/카드 결제를 더하면 원매입 금액을 초과합니다.')
+            used=self.service.invoice_settled(c,company,tx['id'],self.service.allocations(c,company))
+            if payable!=tx['gross'] or amount+used>payable:raise DomainError('CARD_INVOICE_OVERSETTLED','기존 은행/카드 결제를 더하면 원매입 금액을 초과합니다.')
             events.append(invoice);invoice_id=tx['id'];signed=amount
-            refs=[{'invoice_id':invoice['id'],'hash':invoice['context_hash'],'journal':original['id'],'journal_hash':digest(original),'used':already+card_used}]
+            refs=[{'invoice_id':invoice['id'],'hash':invoice['context_hash'],'journal':original['id'],'journal_hash':digest(original),'used':used}]
             lines=[{'account':'payable','side':'debit','amount':amount},{'account':'card_payable','side':'credit','amount':amount}]
         elif data.operation=='cancellation':
             prior,old,j=self._posted_plan(c,company,data.prior_plan_id)
@@ -160,6 +160,7 @@ class CardBooks:
         else:
             if source['kind']!='bank' or not card or any(x in card for x in ('*','X')):raise DomainError('CARD_BILL_BANK','카드번호가 명시된 회사 통장 원본이 필요합니다.')
             claims={x for p in plans if p['state']=='POSTED' and p['input']['operation']=='billing' for x in p['input']['statement_plan_ids']}
+            claims.update(x for j in self.db.list(c,company,'journal') if j['state']=='POSTED' for x in j.get('bank_card_plans',[]))
             signed=0
             for ident in sorted(data.statement_plan_ids):
                 if ident in claims:raise DomainError('CARD_BILL_ALREADY_USED','이미 납부/환급에 연결한 카드 내역입니다.')
@@ -230,7 +231,6 @@ class CardBooks:
         with self.db.connect() as c:
             self.auth.guard(c,actor,company);c.execute('BEGIN')
             plans=self.db.list(c,company,'card_book');balances={};items=[]
-            from .journal_lineage import card_instrument
             journals={j['id']:j for j in self.db.list(c,company,'journal') if j['state']=='POSTED'}
             for journal in journals.values():
                 card=card_instrument(journal,journals)
@@ -246,7 +246,7 @@ class CardBooks:
 
 
 def invoice_card_settled(db,c,company,transaction_id):
-    reversed_ids={j['reversal_of'] for j in db.list(c,company,'journal') if j['state']=='POSTED' and j.get('reversal_of')}
+    reversed_ids=reversed_entries(db.list(c,company,'journal'))
     return sum(p['basis']['signed_card_debt'] for p in db.list(c,company,'card_book') if p['state']=='POSTED' and p['journal_id'] not in reversed_ids and p['basis'].get('invoice_transaction_id')==transaction_id and p['input']['operation'] in ('invoice_charge','cancellation'))
 
 

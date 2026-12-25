@@ -13,20 +13,52 @@ from pydantic import ValidationError
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from .auth import Actor, SESSION_SECONDS, passwordless_login_permitted
+from .auth import Actor, SESSION_SECONDS, STEP_UP_SECONDS, passwordless_login_permitted
 from .ai import Advisor
 from .db import Database, DomainError, now, uid
 from .service import Service, WRITERS
 from .filing import Filings
 from .worker import Queue
 from . import __version__
-from .models import (LoginInput, UserInput, EvidenceInput, TransactionInput, FactsInput, JournalInput,
+from .models import (LoginInput, StepUpInput, UserInput, EvidenceInput, TransactionInput, FactsInput, JournalInput,
                      EvidenceCandidateLinkInput, EvidenceLinkConfirmInput, EvidenceLinkUnlinkInput,
                      RevisionInput, ReverseInput, PeriodInput, CoverageInput, AllocationInput, BankFeeInput, AuthorityInput,
                      CalculationInput, FilingInput, SubmitInput, PaymentInput, ConsultInput, CSVInput)
 
 if TYPE_CHECKING:
     from .integrations.bolta_pipeline_routes import BoltaRuntime
+
+COMPANY = "/api/companies/{company}"
+PLAIN_WRITES = {
+    ("POST", "/api/login"): "Start session",
+    ("POST", "/api/logout"): "Destroy session",
+    ("POST", "/api/session/step-up"): "Check current password",
+    ("PUT", COMPANY + "/uploads/{batch}/files/{file_id}/chunks/{index}"): "Upload bytes",
+    **{("POST", COMPANY + path): reason for reason, paths in {
+        "Collect source material": (
+            "/uploads", "/uploads/{batch}/complete", "/uploads/{batch}/cancel",
+            "/documents/{document}/reprocess", "/evidence", "/imports/csv",
+        ),
+        "Record factual answers only": ("/owner/onboarding", "/events/{ident}/facts", "/transactions/{ident}/bank-nature",
+                                        "/owner/bank-questions"),
+        "Record transaction inputs or candidates": (
+            "/transactions", "/transactions/{ident}/facts", "/transactions/{ident}/bank-fee",
+            "/transactions/{ident}/evidence-links", "/events/{event_id}/crm-links",
+        ),
+        "Prepare proposals without posting": (
+            "/transactions/{ident}/analyze", "/transactions/{ident}/enqueue", "/worker/run",
+            "/events/refresh", "/internal-transfers/refresh", "/journals", "/policies",
+            "/opening-balances", "/book-schedules", "/inventory/receipts", "/inventory/issues",
+            "/inventory/returns", "/payment-books", "/card-books", "/compensation",
+            "/authorities", "/filings", "/vat/returns", "/vat/adjustments",
+        ),
+        "Calculate or consult only": (
+            "/calculations", "/consultations", "/compensation/calculate",
+            "/vat/input-assessment", "/vat/common-input",
+        ),
+        "Create an open period": ("/periods",),
+    }.items() for path in paths},
+}
 
 
 class BodyLimit:
@@ -113,8 +145,11 @@ def create_app(
 
     def actor(request: Request):
         a = svc.auth.session(request.cookies.get("price_session"))
-        if request.method not in ("GET", "HEAD", "OPTIONS") and not hmac.compare_digest(request.headers.get("x-csrf-token", ""), a.csrf):
-            raise DomainError("CSRF_REJECTED", "세션 확인 토큰이 맞지 않습니다.", 403)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), a.csrf):
+                raise DomainError("CSRF_REJECTED", "세션 확인 토큰이 맞지 않습니다.", 403)
+            if not a.verified and (request.method, request.scope["route"].path) not in PLAIN_WRITES:
+                raise DomainError("STEP_UP_REQUIRED", "계속하려면 비밀번호를 확인해 주세요.", 403)
         return a
 
     @app.get("/health")
@@ -129,11 +164,13 @@ def create_app(
     async def login(request: Request):
         server = request.scope.get("server") or ("", None)
         server_host = server[0] if isinstance(server, (list, tuple)) and server else ""
-        if passwordless_login_permitted(request.url.hostname, str(server_host)):
+        raw = await request.body()
+        # Named credentials are always checked, so a reviewer can sign in on the owner's machine.
+        if raw.strip() in (b"", b"null", b"{}") and passwordless_login_permitted(request.url.hostname, str(server_host)):
             token, actor = svc.auth.issue_sole_owner_session()
             return session_response(token, actor)
         try:
-            payload = json.loads(await request.body() or b"null")
+            payload = json.loads(raw or b"null")
         except json.JSONDecodeError:
             return JSONResponse({"code": "VALIDATION_ERROR", "message": "입력 형식을 확인하세요."}, status_code=422)
         try:
@@ -150,18 +187,25 @@ def create_app(
     @app.get("/api/session")
     def session(a: Actor = Depends(actor)): return {"username": a.username, "csrf": a.csrf, "companies": svc.auth.companies(a)}
 
+    @app.post("/api/session/step-up")
+    def step_up(data: StepUpInput, a: Actor = Depends(actor)):
+        svc.auth.step_up(a, data.password)
+        return {"verified": True, "expires_in": STEP_UP_SECONDS}
+
     @app.post("/api/logout")
     def logout(request: Request, a: Actor = Depends(actor)):
         svc.auth.logout(request.cookies["price_session"])
         response = JSONResponse({"ok": True}); response.delete_cookie("price_session", path="/")
         return response
 
-    prefix = "/api/companies/{company}"
+    prefix = COMPANY
     register_upload_routes(app, svc, actor)
     from .casework_routes import register_casework_routes
     register_casework_routes(app, svc, actor)
     from .policy_routes import register_policy_routes
     register_policy_routes(app, svc, actor)
+    from .bank_routes import register_bank_routes
+    register_bank_routes(app, svc, actor)
     from .automation_routes import register_automation_routes
     register_automation_routes(app, svc, actor)
     from .operations_routes import register_operations_routes
@@ -308,6 +352,20 @@ def create_app(
 
     @app.get(prefix + "/audit")
     def audit(company: str, a: Actor = Depends(actor)): return svc.audit_report(a, company)
+
+    @app.get(prefix + "/owner/monthly-close")
+    def monthly_close(company: str, month: str, a: Actor = Depends(actor)):
+        from .monthly_close import monthly
+        with db.connect() as c:
+            c.execute("BEGIN")
+            return monthly(svc, c, a, company, month)[0]
+
+    @app.get(prefix + "/owner/handover.zip")
+    def monthly_handover(company: str, month: str, a: Actor = Depends(actor)):
+        from .handover import handover
+        archive = handover(svc, a, company, month)
+        return Response(archive, media_type="application/zip", headers={
+            "Content-Disposition": f"attachment; filename=price-{month}.zip"})
 
     @app.get(prefix + "/export")
     def export(company: str, a: Actor = Depends(actor)):

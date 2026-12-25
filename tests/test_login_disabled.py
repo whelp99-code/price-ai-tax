@@ -43,6 +43,17 @@ def test_flag_off_keeps_password_rejection(w: World, monkeypatch: pytest.MonkeyP
     assert counts(w) == before
 
 
+def test_named_credentials_are_checked_while_login_is_disabled(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRICE_LOGIN_DISABLED", "1")
+    monkeypatch.delenv("PRICE_ALLOW_PUBLIC_BIND", raising=False)
+    sole_owner(w)
+    with loopback(w) as client:
+        denied = client.post("/api/login", json={"username": w.owner.username, "password": "not-a-password"})
+        assert denied.status_code == 401 and "price_session" not in denied.cookies
+        signed_in = client.post("/api/login", json={"username": w.reviewer.username, "password": PASSWORD}).json()
+        assert signed_in["username"] == w.reviewer.username and signed_in["companies"][0]["role"] == "reviewer"
+
+
 def test_loopback_sole_owner_session_ignores_request_identity(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRICE_LOGIN_DISABLED", "1")
     monkeypatch.delenv("PRICE_ALLOW_PUBLIC_BIND", raising=False)
@@ -51,7 +62,7 @@ def test_loopback_sole_owner_session_ignores_request_identity(w: World, monkeypa
     with loopback(w) as client:
         issued = client.post(
             "/api/login",
-            json={"username": w.viewer.username, "password": "not-a-password", "role": "owner"},
+            json={},
             headers={"x-username": w.viewer.username, "x-role": "owner"},
         )
         assert issued.status_code == 200
@@ -77,7 +88,7 @@ def test_two_owners_fail_without_creating_users(w: World, monkeypatch: pytest.Mo
     before = counts(w)
     assert before[2] >= 2
     with loopback(w) as client:
-        denied = client.post("/api/login", json={"username": w.owner.username, "password": PASSWORD})
+        denied = client.post("/api/login", json={})
         assert denied.status_code == 401
         assert denied.json()["code"] == "SOLE_OWNER_REQUIRED"
         assert "price_session" not in denied.cookies

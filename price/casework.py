@@ -310,7 +310,8 @@ class Casework:
             if data.question=='business_use' and old and old['answer']!=data.answer and 'use_type' in answers:
                 dependent=answers['use_type'];self.db.replace(c,company,'event_fact',dependent['id'],{**dependent,'active':False},dependent['revision'])
             self.db.create(c,company,'fact_answer_request',{'request_hash':request_hash,'fact_id':fact['id'],'actor':actor.id},ident=key)
-            self.db.audit(c,company,actor.id,'event.fact_answered',ident,{'question':data.question,'fact_id':fact['id'],'revision':fact['revision']})
+            self.db.audit(c,company,actor.id,'event.fact_answered',ident,{
+                **actor.testimony(data.question,data.answer),'fact_id':fact['id'],'revision':fact['revision']})
             if data.answer=='unknown':
                 from .review_cases import ensure_review_case
                 ensure_review_case(self.db,c,company,event,digest(self._answers(c,company,event)),actor.id,'대표가 이 거래의 업무 사실을 알 수 없어 자료 확인과 담당자 검토가 필요합니다.')

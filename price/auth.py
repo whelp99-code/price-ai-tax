@@ -16,6 +16,7 @@ from .sql_types import read_row, row_value
 
 ITERATIONS = 600_000
 SESSION_SECONDS = 8 * 3600
+STEP_UP_SECONDS = 600
 
 
 def password_hash(password: str, salt: str) -> str:
@@ -57,11 +58,17 @@ class Actor:
     username: str
     csrf: str = ""
     worker: bool = False
+    verified: bool = False
+
+    def testimony(self, question: str, answer: str | bool) -> dict[str, object]:
+        return {"question": question, "answer": answer, "answered_at": now(),
+                "session_verified": self.verified, "accounting_approval": False}
 
 
 class Auth:
     def __init__(self, db: Database):
         self.db: Database = db
+        self._verified: dict[str, float] = {}
 
     def guard(self, c: sqlite3.Connection, actor: Actor, company: str,
               allowed: tuple[str, ...] = ("owner", "preparer", "reviewer", "viewer")) -> str:
@@ -96,7 +103,12 @@ class Auth:
             _ = self.db.audit(c, company, user["id"], "company.initialized", company, {"demo": demo})
             return company, Actor(user["id"], user["username"])
 
-    def login(self, username: str, password: str) -> tuple[str, Actor]:
+    def _mark_verified(self, csrf: str) -> None:
+        current = time.monotonic()
+        self._verified = {k: v for k, v in self._verified.items() if v > current}
+        self._verified[csrf] = current + STEP_UP_SECONDS
+
+    def _authenticate(self, username: str, password: str, session: Actor | None = None) -> tuple[str, Actor] | None:
         failure = None
         authenticated: tuple[str, Actor] | None = None
         with self.db.transaction() as c:
@@ -114,16 +126,29 @@ class Auth:
             else:
                 _ = c.execute("UPDATE users SET failures=0,locked_until=0 WHERE id=?", (row["id"],))
                 _ = c.execute("DELETE FROM sessions WHERE expires_at<=?", (ts,))
+                if session is not None:
+                    if not c.execute("SELECT 1 FROM sessions WHERE user_id=? AND csrf=?", (row["id"], session.csrf)).fetchone():
+                        raise DomainError("UNAUTHENTICATED", "다시 로그인해 주세요.", 401)
+                    self._mark_verified(session.csrf)
+                    return None
                 token, csrf = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
                 _ = c.execute("INSERT INTO sessions VALUES(?,?,?,?)", (token_hash(token), row["id"], csrf, ts + SESSION_SECONDS))
                 user_id = row_value(row, "id", str)
                 stored_username = row_value(row, "username", str)
-                actor = Actor(user_id, stored_username, csrf)
+                self._mark_verified(csrf)
+                actor = Actor(user_id, stored_username, csrf, verified=True)
                 authenticated = token, actor
         if failure:
             raise failure
-        assert authenticated is not None
         return authenticated
+
+    def login(self, username: str, password: str) -> tuple[str, Actor]:
+        result = self._authenticate(username, password)
+        assert result is not None
+        return result
+
+    def step_up(self, actor: Actor, password: str) -> None:
+        _ = self._authenticate(actor.username, password, actor)
 
     def issue_sole_owner_session(self) -> tuple[str, Actor]:
         with self.db.transaction() as c:
@@ -159,11 +184,35 @@ class Auth:
             user_id = row_value(row, "id", str)
             username = row_value(row, "username", str)
             csrf = row_value(row, "csrf", str)
-            return Actor(user_id, username, csrf)
+            return Actor(user_id, username, csrf, verified=self._verified.get(csrf, 0) > time.monotonic())
 
     def logout(self, token: str):
         with self.db.transaction() as c:
-            _ = c.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(token),))
+            for row in c.execute("DELETE FROM sessions WHERE token_hash=? RETURNING csrf", (token_hash(token),)):
+                self._verified.pop(row[0], None)
+
+    def _revoke(self, c: sqlite3.Connection, user_id: str) -> int:
+        for row in c.execute("SELECT csrf FROM sessions WHERE user_id=?", (user_id,)):
+            self._verified.pop(row[0], None)
+        return c.execute("DELETE FROM sessions WHERE user_id=?", (user_id,)).rowcount
+
+    def set_password(self, username: str, password: str) -> int:
+        password = password.strip()
+        if not 12 <= len(password) <= 256:
+            raise DomainError("INVALID_PASSWORD", "비밀번호는 12~256자로 입력하세요.")
+        salt = secrets.token_hex(16)
+        with self.db.transaction() as c:
+            row = read_row(c.execute("SELECT id FROM users WHERE username=?", (username,)))
+            if not row:
+                raise DomainError("NOT_FOUND", "사용자를 찾을 수 없습니다.")
+            user_id = row_value(row, "id", str)
+            _ = c.execute("UPDATE users SET salt=?,password_hash=?,failures=0,locked_until=0 WHERE id=?",
+                          (salt, password_hash(password, salt), user_id))
+            revoked = self._revoke(c, user_id)
+            for membership in c.execute("SELECT company_id FROM memberships WHERE user_id=?", (user_id,)):
+                _ = self.db.audit(c, membership[0], "local-cli", "member.password_set", user_id,
+                                  {"sessions_revoked": revoked})
+            return revoked
 
     def companies(self, actor: Actor) -> list[dict[str, object]]:
         with self.db.connect() as c:
@@ -191,7 +240,7 @@ class Auth:
             for company_id in company_ids:
                 _ = self.guard(c, actor, company_id, ("owner",))
             _ = c.execute("UPDATE users SET disabled=1 WHERE id=?", (user_id,))
-            revoked = c.execute("DELETE FROM sessions WHERE user_id=?", (user_id,)).rowcount
+            revoked = self._revoke(c, user_id)
             for company_id in company_ids:
                 _ = self.db.audit(c, company_id, actor.id, "member.disabled", user_id,
                               {"sessions_revoked": revoked})

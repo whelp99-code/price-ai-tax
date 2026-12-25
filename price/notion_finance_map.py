@@ -147,6 +147,12 @@ def supplier_biz_digits(props: Mapping[str, JsonValue]) -> str:
         raw = labeled.group(1) if labeled else ""
     digits = re.sub(r"\D", "", str(raw))
     return digits if len(digits) == 10 else ""
+def approval_date(approval: str) -> date:
+    if not re.fullmatch(r"[0-9]{8}[0-9A-Za-z]{16}", approval):
+        raise ValueError("invalid approval")
+    return date.fromisoformat(approval[:8])
+
+
 def purchase_issue_date(title: str) -> date | None:
     """Original issue date at the end of 거래명. Not 실제 처리일 or createdAt."""
     match = _TITLE_ISSUE_DATE.search(title or "")
@@ -394,7 +400,11 @@ def map_row(row: Mapping[str, JsonValue], decision: OwnerDecision | None = None)
             approval_tail=approval_tail,
             approval=approval,
         )
-    event_date = _event_date(props)
+    try:
+        event_date = approval_date(approval) if kind == "invoice" and approval else _event_date(props)
+    except ValueError:
+        return Hold(page_id, classification, "invalid approval date", net, tax, gross,
+                    issue_date=issue_date, approval_tail=approval_tail, approval=approval)
     if event_date is None:
         return Hold(page_id, classification, "no event date; not fixed", net, tax, gross, issue_date=issue_date, approval_tail=approval_tail, approval=approval)
     tax_category = "exempt" if treatment == "exempt" else "standard" if kind == "invoice" else "unknown"

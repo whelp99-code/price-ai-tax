@@ -1,3 +1,4 @@
+from datetime import date
 import json
 import sqlite3
 import time
@@ -5,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from price.auth import Actor
 from price.db import DomainError
+from price.financial_statements import FinancialStatements
 from price.models import *
 from price.filing import Filings
 from price.worker import Queue
@@ -87,6 +89,136 @@ def test_partial_and_full_reconciliation(w):
     w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=sale['id'],amount=600,reason='잔여 수금'))
     assert w.analyze(bank)['journal']['state']=='VALIDATED'
 
+@pytest.mark.parametrize('direction,settlement',[('sale','receipt'),('purchase','payment')])
+def test_combined_settlement_waits_for_every_invoice(w,direction,settlement):
+    first,second=[w.tx(direction=direction,deductible=True) for _ in range(2)]
+    w.post(first)
+    bank=w.tx(kind='bank',direction=settlement,net=1100,tax=0)
+    for invoice,amount in [(first,500),(second,600)]:
+        w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=invoice['id'],amount=amount,reason='합산 정산'))
+    draft=w.analyze(bank)['journal']
+    approved=w.svc.transition_journal(w.reviewer,w.company,draft['id'],'approve',draft['revision'])
+    with pytest.raises(DomainError) as error:
+        w.svc.transition_journal(w.owner,w.company,approved['id'],'post',approved['revision'])
+    assert error.value.code=='PAYMENT_INVOICE_NOT_POSTED'
+    w.post(second)
+    assert w.svc.transition_journal(w.owner,w.company,approved['id'],'post',approved['revision'])['state']=='POSTED'
+
+
+def test_reversed_payment_frees_the_invoice_until_the_reversal_is_undone(w):
+    purchase=w.tx(direction='purchase',deductible=True)
+    w.post(purchase)
+    def pay():
+        bank=w.tx(kind='bank',direction='payment',net=1100,tax=0)
+        w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=1100,reason='대금'))
+        return bank
+    def undo(journal):
+        j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','잘못 보낸 돈',journal['revision'])
+        for who,action in [(w.owner,'validate'),(w.reviewer,'approve'),(w.owner,'post')]:
+            j=w.svc.transition_journal(who,w.company,j['id'],action,j['revision'],'확인')
+        return j
+    reversal=undo(w.post(pay()))
+    undo(reversal)
+    with pytest.raises(DomainError) as error:pay()
+    assert error.value.code=='OVER_ALLOCATION'
+    w2=w.tx(direction='purchase',deductible=True);w.post(w2);purchase=w2
+    returned=undo(w.post(pay()))
+    assert w.post(pay())['state']=='POSTED'
+    with pytest.raises(DomainError) as error:undo(returned)
+    assert error.value.code=='OVER_ALLOCATION'
+
+
+def test_paid_invoice_cannot_be_reversed_before_its_payment(w):
+    purchase=w.tx(direction='purchase',deductible=True)
+    booked=w.post(purchase)
+    bank=w.tx(kind='bank',direction='payment',net=1100,tax=0)
+    w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=1100,reason='대금'))
+    paid=w.post(bank)
+    def undo(journal):
+        j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','정정',journal['revision'])
+        for who,action in [(w.owner,'validate'),(w.reviewer,'approve'),(w.owner,'post')]:
+            j=w.svc.transition_journal(who,w.company,j['id'],action,j['revision'],'확인')
+        return j
+    with pytest.raises(DomainError) as error:undo(booked)
+    assert error.value.code=='INVOICE_SETTLED'
+    returned=undo(paid)
+    draft=next(j for j in w.svc.list_objects(w.owner,w.company,'journal') if j.get('reversal_of')==booked['id'])
+    assert w.svc.transition_journal(w.owner,w.company,draft['id'],'post',draft['revision'],'확인')['state']=='POSTED'
+    with pytest.raises(DomainError) as error:undo(returned)
+    assert error.value.code=='PAYMENT_INVOICE_NOT_POSTED'
+
+
+def test_payment_moves_from_a_withdrawn_invoice_to_its_replacement(w):
+    def undo(journal):
+        j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','정정',journal['revision'])
+        for who,action in [(w.owner,'validate'),(w.reviewer,'approve'),(w.owner,'post')]:
+            j=w.svc.transition_journal(who,w.company,j['id'],action,j['revision'],'확인')
+        return j
+    def link(invoice):
+        w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=invoice['id'],amount=1100,reason='대금'))
+        return w.post(bank)
+    def open_rows():
+        p=next(p for p in w.svc.list_objects(w.owner,w.company,'period') if p['label']==period['label'])
+        return [b['id'] for b in w.svc.readiness(w.owner,w.company,p['id'])['blockers'] if b['code']=='UNPOSTED_TRANSACTION']
+    period=w.period()
+    wrong=w.tx(direction='purchase',deductible=True)
+    bank=w.tx(kind='bank',direction='payment',net=1100,tax=0)
+    booked=w.post(wrong)
+    returned=undo(link(wrong))
+    assert open_rows()==[bank['id']]
+    report=FinancialStatements(w.svc).build(w.owner,w.company,date(2026,9,1),date(2026,9,30))
+    assert [b['id'] for b in report['blockers'] if b['code']=='UNPOSTED_TRANSACTION']==[bank['id']]
+    undo(booked)
+    right=w.tx(direction='purchase',deductible=True);w.post(right)
+    assert link(right)['state']=='POSTED' and open_rows()==[]
+    accounts={}
+    for j in w.svc.list_objects(w.owner,w.company,'journal'):
+        if j['state']=='POSTED':
+            for x in j['lines']:accounts[x['account']]=accounts.get(x['account'],0)+x['amount']*(1 if x['side']=='debit' else -1)
+    assert accounts['cash']==-1100 and accounts['payable']==0 and accounts['expense']==1000
+    with pytest.raises(DomainError) as error:undo(returned)
+    assert error.value.code=='BANK_REUSED'
+    with pytest.raises(DomainError) as error:w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=wrong['id'],amount=1,reason='중복'))
+    assert error.value.code=='OVER_ALLOCATION'
+
+
+@pytest.mark.parametrize('edit',['fee','nature'])
+def test_an_edited_bank_row_must_be_booked_again_not_restored(w,edit):
+    from price.bank_entries import NatureAnswer
+    def undo(journal):
+        j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','정정',journal['revision'])
+        for who,action in [(w.owner,'validate'),(w.reviewer,'approve'),(w.owner,'post')]:
+            j=w.svc.transition_journal(who,w.company,j['id'],action,j['revision'],'확인')
+        return j
+    invoice=w.tx(direction='purchase',deductible=True,net=10000,tax=1000,gross=11000);w.post(invoice)
+    bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500)
+    fee=lambda amount:w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=w.svc.get_object(w.owner,w.company,'transaction',bank['id'])['revision'],amount=amount,reason='수수료'))
+    link=lambda amount:w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=invoice['id'],amount=amount,reason='대금'))
+    fee(500);link(10000)
+    returned=undo(w.post(bank))
+    if edit=='fee':fee(400)
+    else:w.svc.record_bank_nature(w.owner,w.company,bank['id'],NatureAnswer(value='bank_fee',expected_revision=w.svc.get_object(w.owner,w.company,'transaction',bank['id'])['revision']))
+    with pytest.raises(DomainError) as error:undo(returned)
+    assert error.value.code=='SOURCE_CHANGED'
+    if edit=='fee':
+        link(10100)
+        assert ('commission_expense','debit',400) in [(x['account'],x['side'],x['amount']) for x in w.post(bank)['lines']]
+
+
+def test_undoing_a_reversal_restores_the_link_to_the_invoice(w):
+    def undo(journal):
+        j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','정정',journal['revision'])
+        for who,action in [(w.owner,'validate'),(w.reviewer,'approve'),(w.owner,'post')]:
+            j=w.svc.transition_journal(who,w.company,j['id'],action,j['revision'],'확인')
+        return j
+    invoice=w.tx();w.post(invoice)
+    first,second=[w.tx(kind='bank',direction='receipt',net=1100,tax=0) for _ in range(2)]
+    pay=lambda row:w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=row['id'],invoice_id=invoice['id'],amount=1100,reason='입금'))
+    pay(first);undo(undo(w.post(first)))
+    with pytest.raises(DomainError) as error:pay(second)
+    assert error.value.code=='OVER_ALLOCATION'
+
+
 def test_bank_fee_splits_payment_and_caps_allocation(w):
     purchase=w.tx(direction='purchase',deductible=True,net=10000,tax=1000,gross=11000)
     bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500,tax_category='unknown')
@@ -97,7 +229,7 @@ def test_bank_fee_splits_payment_and_caps_allocation(w):
     w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=10000,reason='공급가 지급'))
     journal=w.analyze(bank)['journal']
     assert journal['state']=='VALIDATED'
-    assert [(x['account'],x['side'],x['amount']) for x in journal['lines']]==[('payable','debit',10000),('expense','debit',500),('cash','credit',10500)]
+    assert [(x['account'],x['side'],x['amount']) for x in journal['lines']]==[('payable','debit',10000),('commission_expense','debit',500),('cash','credit',10500)]
 
 def test_bank_fee_recorder_cannot_approve_the_journal(w):
     bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500,tax_category='unknown')
@@ -124,6 +256,7 @@ def test_bank_fee_only_on_unposted_payments(w):
     with w.db.connect() as c: revision=w.db.get(c,w.company,'transaction',bank['id'])['revision']
     with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=revision,amount=500,reason='이미 전액 배분'))
     assert error.value.code=='OVER_ALLOCATION'
+    w.post(purchase)
     w.post(bank)
     with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=revision,amount=0,reason='확정 후 변경'))
     assert error.value.code=='POSTED_BANK_IMMUTABLE'

@@ -13,6 +13,14 @@ def original_entry(journal,index):
     return current
 
 
+def reversed_entries(journals):
+    """Posted entries whose reversal still stands; reversing a reversal restores the original."""
+    undone_by={j['reversal_of']:j['id'] for j in journals if j['state']=='POSTED' and j.get('reversal_of')}
+    def standing(ident):
+        return ident not in undone_by or not standing(undone_by[ident])
+    return {ident for ident in undone_by if not standing(ident)}
+
+
 def internal_entry(journal,index):
     root=original_entry(journal,index)
     return bool(root.get('internal_transfer_id') and root.get('external_cash_flow') is False)

@@ -102,6 +102,21 @@ def register_upload_routes(app, service, actor_dependency):
     def extraction_coverage(company: str, document: str, a: Actor = Depends(actor_dependency)):
         return extraction.coverage(a, company, document)
 
+    @app.get(prefix + '/documents/{document}/spending-review')
+    def spending_review(company: str, document: str, a: Actor = Depends(actor_dependency)):
+        from .card_match import review_cards
+        from .extractions import source_records
+        with service.db.connect() as c:
+            c.execute('BEGIN')
+            service.auth.guard(c, a, company, ('owner', 'reviewer', 'preparer'))
+            doc = extraction._document(c, company, document)
+            rows = [r for r in source_records(service.db, c, company, document) if r['kind'] == 'card_transactions']
+            payroll = [r for r in service.db.list(c, company, 'payroll_record')
+                       if r['document_id'] == document and doc['state'] == 'NORMALIZED']
+            return {'state': doc['state'], 'cards': review_cards(service.db, c, company, rows),
+                    'payroll': payroll, 'payroll_verification': 'synthetic_only',
+                    'notice': '같은 기록을 찾지 못해도 새 지출로 추가하지 않습니다. 원본을 확인해 주세요. 급여는 예시 자료로만 시험했습니다.'}
+
     @app.get(prefix + '/owner/home')
     def owner_home(company: str, a: Actor = Depends(actor_dependency)):
         return owner.home(a, company)
@@ -121,6 +136,7 @@ def register_upload_routes(app, service, actor_dependency):
         return {'accepted_institution_formats': [], 'development_readers': [
                     {'id': 'korean-csv-bank', 'kind': 'bank_statement', 'verification': 'synthetic_only'},
                     {'id': 'korean-csv-card', 'kind': 'card_transactions', 'verification': 'synthetic_only'},
+                    {'id': 'korean-csv-payroll', 'kind': 'payroll_register', 'verification': 'synthetic_only'},
                     {'id': 'korean-csv-invoice-list', 'kind': 'tax_invoice_list', 'verification': 'synthetic_only'},
                     {'id': 'korean-csv-purchase-order', 'kind': 'purchase_order', 'verification': 'synthetic_only'},
                     {'id': 'bounded-source-xlsx', 'kind': 'source_workbook', 'verification': 'synthetic_only'},

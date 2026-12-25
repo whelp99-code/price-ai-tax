@@ -64,6 +64,47 @@ def test_invoice_does_not_choose_company_or_deductibility():
     assert 'company_ownership' in r['context_pending']
 
 
+def test_hometax_card_without_approval():
+    raw = ('usedDate,cardNo,memberStoreName,memberStoreCorpNo,totalAmount,supplyValue,taxAmount\n'
+           '2026-02-01,****1234,시험점,SYNTH,-550,500,50\n').encode()
+    record = parse_source_table(raw)['records'][0]
+    assert record['kind'] == 'card_transactions'
+    assert record['values']['gross'] == '-550'
+    assert record['values']['counterparty_id'] == 'SYNTH'
+
+
+@pytest.mark.parametrize('status,cancelled,expected', [('NONE', '', '550'), ('FULL_CANCEL', '550', '-550'),
+                                                      ('PARTIAL_CANCEL', '50', '-50')])
+def test_card_approval_export(status, cancelled, expected):
+    raw = ('usedAt,cardNo,memberStoreName,approvalNo,usedKrwAmount,canceledKrwAmount,cancelType\n'
+           f'2026-02-01T02:03:04,****1234,시험점,REF-A,550,{cancelled},{status}\n').encode()
+    values = parse_source_table(raw)['records'][0]['values']
+    assert (values['gross'], values['reference'], values['currency']) == (expected, 'REF-A', 'KRW')
+
+
+PAYROLL = '지급일,사번,총급여,소득세,지방소득세,근로자부담보험료,실수령액,비고\n2026-01-01,EMP-A,200,10,1,20,169,\n'
+
+
+@pytest.mark.parametrize('value', ['168', '169.5', ''])
+def test_unbalanced_or_invalid_payroll_never_published(w, value):
+    upload(w, PAYROLL.replace('169', value).encode())
+    result = Ingestion(w.svc).run_once(w.company)
+    assert result['state'] == 'BLOCKED'
+    assert Uploads(w.svc).document(w.owner, w.company, result['document_id'])['state'] == 'VALIDATION_REQUIRED'
+    with w.db.connect() as c:
+        assert not w.db.list(c, w.company, 'payroll_record')
+
+
+@pytest.mark.parametrize('separator', ['-', '', ' '])
+def test_payroll_rejects_resident_number_even_in_unused_column(w, separator):
+    raw = (PAYROLL.rstrip() + '990101' + separator + '1' + '0' * 6).encode()
+    with pytest.raises(DomainError) as exc:
+        upload(w, raw)
+    assert exc.value.code == 'PAYROLL_RESIDENT_NUMBER'
+    with w.db.connect() as c:
+        assert not c.execute('SELECT 1 FROM upload_documents').fetchone()
+
+
 @pytest.mark.parametrize('value,expected', [('1,234', '1234'), ('(1,234)', '-1234'), ('₩ 100', '100'), ('100원', '100'), ('12.34', '12.34'), ('-2', '-2'), ('', None)])
 def test_decimal_exact_source_amount(value, expected):
     assert amount(value) == expected

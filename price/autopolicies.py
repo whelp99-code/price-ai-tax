@@ -52,18 +52,22 @@ class PolicyAction(UploadInput):
     reason:Annotated[StrictStr,Field(min_length=1,max_length=1000)]
 
 
-class PolicyEngine:
+class ReviewedRules:
+    kind = 'auto_policy'
+    audit_prefix = 'policy'
+    spec_model: type[UploadInput] = PolicyInput
+
     def __init__(self,service,*,posting_enabled=False):
         self.service,self.db,self.auth,self.casework=service,service.db,service.auth,Casework(service)
         self.posting_enabled=posting_enabled is True
 
-    def create(self,actor,company,data:PolicyInput):
-        data=PolicyInput.model_validate(data)
+    def create(self,actor,company,data):
+        spec=self.spec_model.model_validate(data).model_dump(mode='json')
         with self.db.transaction() as c:
             self.auth.guard(c,actor,company,('owner','preparer'))
-            for authority in data.authority_ids:self.db.get(c,company,'authority',authority)
-            policy=self.db.create(c,company,'auto_policy',{'spec':data.model_dump(mode='json'),'state':'DRAFT','author':actor.id,'reviewed_by':None,'review_hash':None})
-            self.db.audit(c,company,actor.id,'policy.created',policy['id'])
+            for authority in spec['authority_ids']:self.db.get(c,company,'authority',authority)
+            policy=self.db.create(c,company,self.kind,{'spec':spec,'state':'DRAFT','author':actor.id,'reviewed_by':None,'review_hash':None})
+            self.db.audit(c,company,actor.id,self.audit_prefix+'.created',policy['id'])
             return policy
 
     def _authorities(self,c,company,policy,on_date):
@@ -75,6 +79,16 @@ class PolicyEngine:
             self.auth.guard(c,Actor(authority['reviewed_by'],'authority-reviewer'),company,('owner','reviewer'))
             values.append((authority['id'],authority['revision'],digest(authority)))
         return values
+
+    def revoke(self,actor,company,ident,data:PolicyAction):
+        with self.db.transaction() as c:
+            self.auth.guard(c,actor,company,('owner','reviewer'))
+            p=self.db.get(c,company,self.kind,ident)
+            if p['revision']!=data.expected_revision:raise DomainError('STALE_VERSION','정책이 변경되었습니다.')
+            updated=self.db.replace(c,company,self.kind,ident,{**p,'state':'REVOKED','revoked_by':actor.id,'reason':data.reason},p['revision'])
+            posted=[j['id'] for j in self.db.list(c,company,'journal') if j.get('policy_id')==ident and j['state']=='POSTED']
+            self.db.audit(c,company,actor.id,self.audit_prefix+'.revoked',ident,{'posted_review_ids':posted})
+            return {'policy':updated,'posted_review_ids':posted,'posted_records_changed':False}
 
     def _proposal(self,c,company,policy,event_id):
         event=self.casework._fresh_event(c,company,event_id)
@@ -111,7 +125,7 @@ class PolicyEngine:
         data=PolicyReview.model_validate(data)
         with self.db.transaction() as c:
             self.auth.guard(c,actor,company,('reviewer',))
-            policy=self.db.get(c,company,'auto_policy',ident)
+            policy=self.db.get(c,company,self.kind,ident)
             if policy['revision']!=data.expected_revision or policy['state']!='DRAFT':raise DomainError('POLICY_STATE','검토할 정책 버전이 바뀌었습니다.')
             if policy['author']==actor.id:raise DomainError('SELF_APPROVAL','정책 작성자와 검토자는 달라야 합니다.',403)
             if len({case.event_id for case in data.cases})!=len(data.cases):raise DomainError('POLICY_TRUTH_DUPLICATE','같은 사례를 반복하여 시험 수를 늘릴 수 없습니다.')
@@ -122,20 +136,22 @@ class PolicyEngine:
                 if normalize(proposal['lines'])!=normalize([x.model_dump() for x in case.expected_lines]):raise DomainError('POLICY_TRUTH_MISMATCH','독립 기대 전표와 계산된 전표가 다릅니다.')
                 truth.append({'event_id':case.event_id,'input_hash':proposal['input_hash'],'expected_lines':[x.model_dump() for x in case.expected_lines]})
             body={**policy,'state':'REVIEWED','reviewed_by':actor.id,'review_hash':digest(policy['spec']),'truth_cases':truth,'review_reason':data.reason,'review_basis':'application_recorded_independent_cases','legal_professional_signoff':False}
-            updated=self.db.replace(c,company,'auto_policy',ident,body,policy['revision'])
-            self.db.audit(c,company,actor.id,'policy.reviewed',ident,{'cases':len(truth),'hash':body['review_hash']})
+            updated=self.db.replace(c,company,self.kind,ident,body,policy['revision'])
+            self.db.audit(c,company,actor.id,self.audit_prefix+'.reviewed',ident,{'cases':len(truth),'hash':body['review_hash']})
             return updated
 
     def activate(self,actor,company,ident,data:PolicyAction):
         with self.db.transaction() as c:
             self.auth.guard(c,actor,company,('owner',))
-            p=self.db.get(c,company,'auto_policy',ident)
+            p=self.db.get(c,company,self.kind,ident)
             if p['revision']!=data.expected_revision or p['state']!='REVIEWED':raise DomainError('POLICY_STATE','독립 사례 검토가 완료된 정책만 활성화할 수 있습니다.')
             self.auth.guard(c,Actor(p['reviewed_by'],'policy-reviewer'),company,('reviewer',))
             if actor.id==p['reviewed_by'] or p['review_hash']!=digest(p['spec']):raise DomainError('POLICY_INDEPENDENCE','정책 검토와 배포 권한을 분리해야 합니다.',403)
-            updated=self.db.replace(c,company,'auto_policy',ident,{**p,'state':'ACTIVE','activated_by':actor.id},p['revision'])
-            self.db.audit(c,company,actor.id,'policy.activated',ident,{'execution_enabled':self.posting_enabled,'reason':data.reason})
+            updated=self.db.replace(c,company,self.kind,ident,{**p,'state':'ACTIVE','activated_by':actor.id},p['revision'])
+            self.db.audit(c,company,actor.id,self.audit_prefix+'.activated',ident,{'execution_enabled':self.posting_enabled,'reason':data.reason})
             return updated
+
+class PolicyEngine(ReviewedRules):
 
     def evaluate(self,actor,company,ident,event_id):
         with self.db.transaction() as c:
@@ -182,13 +198,3 @@ class PolicyEngine:
         self.db.replace(c,company,'posting_authorization',ident,{**a,'state':'EXECUTED','journal_id':posted['id']},a['revision'])
         self.db.audit(c,company,system.id,'journal.policy_posted',posted['id'],{'authorization_id':ident,'policy_id':p['id'],'input_hash':a['input_hash'],'requested_by':actor.id})
         return posted
-
-    def revoke(self,actor,company,ident,data:PolicyAction):
-        with self.db.transaction() as c:
-            self.auth.guard(c,actor,company,('owner','reviewer'))
-            p=self.db.get(c,company,'auto_policy',ident)
-            if p['revision']!=data.expected_revision:raise DomainError('STALE_VERSION','정책이 변경되었습니다.')
-            updated=self.db.replace(c,company,'auto_policy',ident,{**p,'state':'REVOKED','revoked_by':actor.id,'reason':data.reason},p['revision'])
-            posted=[j['id'] for j in self.db.list(c,company,'journal') if j.get('policy_id')==ident and j['state']=='POSTED']
-            self.db.audit(c,company,actor.id,'policy.revoked',ident,{'posted_review_ids':posted})
-            return {'policy':updated,'posted_review_ids':posted,'posted_records_changed':False}

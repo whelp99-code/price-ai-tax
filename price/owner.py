@@ -96,7 +96,9 @@ class OwnerView:
             values = data.model_dump(exclude={'expected_revision', 'confirmed'})
             values.update(business_number=number, confirmed_by=actor.id, verification='owner_factual_statement', legal_registry_verified=False)
             result = self.db.replace(c, company, 'company_facts', current['id'], values, current['revision']) if current else self.db.create(c, company, 'company_facts', values)
-            self.db.audit(c, company, actor.id, 'company.facts_confirmed', result['id'], {'revision': result['revision'], 'source_document_id': data.source_document_id})
+            self.db.audit(c, company, actor.id, 'company.facts_answered', result['id'], {
+                **actor.testimony('company_and_instruments_correct', data.confirmed),
+                'revision': result['revision'], 'source_document_id': data.source_document_id})
             from .source_identity import hold_sources_on_fact_change
             from .casework import Casework
             affected = hold_sources_on_fact_change(self.db, c, company, result, actor.id)

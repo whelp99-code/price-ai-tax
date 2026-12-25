@@ -38,7 +38,7 @@ class PaymentBooks:
         self.service._locked(c,company,bank['values']['date'][:10])
         links=[a for a in self.db.list(c,company,'event_settlement') if a['payment_id']==event_id and self.links._valid(c,company,a)]
         if sum(a['amount'] for a in links)!=total:raise DomainError('PAYMENT_NOT_FULLY_MATCHED','통장금액 전부가 검토된 청구·결제 관계로 설명되어야 합니다.')
-        journals=self.db.list(c,company,'journal');existing=self.db.list(c,company,'allocation')
+        journals=self.db.list(c,company,'journal');existing=self.service.allocations(c,company)
         parts=[]
         for link in sorted(links,key=lambda a:a['id']):
             invoice=self.events._fresh_event(c,company,link['invoice_id'])
@@ -49,9 +49,7 @@ class PaymentBooks:
             tx=self.db.get(c,company,'transaction',journal['transaction_id'])
             if tx['revision']!=journal['transaction_revision'] or (bank['direction'],tx['direction']) not in (('receipt','sale'),('payment','purchase')) or tx['currency']!='KRW':
                 raise DomainError('PAYMENT_INVOICE_CHANGED','원청구 방향·통화·버전이 맞지 않습니다.')
-            used=sum(a['amount'] for a in existing if a['invoice_id']==tx['id'])
-            from .card_books import invoice_card_settled
-            used+=invoice_card_settled(self.db,c,company,tx['id'])
+            used=self.service.invoice_settled(c,company,tx['id'],existing)
             planned=sum(a['amount'] for a in parts if a['invoice_transaction_id']==tx['id'])
             if used+planned+link['amount']>tx['gross']:raise DomainError('PAYMENT_INVOICE_OVERPAID','이미 반영한 결제를 포함하면 원청구 금액을 초과합니다.')
             parts.append({'link_id':link['id'],'link_hash':digest(link),'invoice_event_id':invoice['id'],'invoice_hash':invoice['context_hash'],

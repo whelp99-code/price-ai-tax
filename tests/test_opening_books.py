@@ -4,7 +4,7 @@ from price.opening_books import OpeningBooks,OpeningRequest,OpeningReview
 from price.opening_sources import try_parse_opening
 from price.ingestion import Ingestion
 from price.db import DomainError
-from price.models import CalculationInput,PeriodInput
+from price.models import AllocationInput,CalculationInput,PeriodInput
 from test_source_ingestion import upload
 
 OPENING=('합성 전기말 잔액 자료\n기준일: 2026-09-01\n통화: KRW\n'
@@ -18,12 +18,33 @@ def proposed(w,raw=OPENING):
     return engine,engine.propose(w.owner,w.company,OpeningRequest(document_id=doc,idempotency_key='opening-test-0001')),doc
 
 
+def test_prior_invoices_cannot_spend_opening_payable_twice(w):
+    invoices=[w.tx(direction='purchase',event_date='2026-08-31') for _ in range(2)]
+    engine,plan,_=proposed(w)
+    engine.approve(w.reviewer,w.company,plan['id'],OpeningReview(expected_revision=plan['revision'],reason='이월 확인'))
+    engine.post(w.owner,w.company,plan['id'])
+    def pay(invoice):
+        bank=w.tx(kind='bank',direction='payment',tax=0,net=1100)
+        w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=invoice['id'],amount=1100,reason='이월 대금'))
+        return w.post(bank)
+    assert pay(invoices[0])['state']=='POSTED'
+    with pytest.raises(DomainError) as error:pay(invoices[1])
+    assert error.value.code=='PAYMENT_INVOICE_NOT_POSTED'
+
+
 def test_original_opening_csv_is_auto_read_without_owner_mapping():
     result=try_parse_opening(OPENING)
     assert result['state']=='NORMALIZED' and result['record_count']==5
     assert result['records'][0]['values']['ledger_account']=='cash'
     assert result['records'][0]['fields']['debit']['row']==5
     assert result['document_kind']=='opening_balances'
+
+
+def test_accumulated_deficit_reduces_equity():
+    raw=OPENING.replace('자본금,0,10000\n'.encode(),'자본금,0,12000\n이월결손금,2000,0\n'.encode()).replace(b'11101,11101',b'13101,13101')
+    result=try_parse_opening(raw)
+    assert result['state']=='NORMALIZED',result['issues']
+    assert [(r['values']['debit'],r['values']['credit']) for r in result['records'] if r['values']['ledger_account']=='equity']==[('0','12000'),('2000','0')]
 
 
 def test_unknown_account_unbalanced_and_missing_date_not_guessed():

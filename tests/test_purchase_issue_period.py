@@ -55,7 +55,7 @@ def _report() -> MapReport:
 def test_title_issue_date_ignores_processed_date_and_created_at():
     item = map_row(_purchase("page-in", INSIDE, "합성 | 2026-10-20"))
     assert item.issue_date == date(2026, 10, 20)
-    assert item.draft.event_date == date(2026, 10, 19)
+    assert item.draft.event_date == date(2026, 1, 15)
     assert item.issue_date != item.draft.event_date
 
 

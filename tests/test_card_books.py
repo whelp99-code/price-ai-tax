@@ -3,8 +3,9 @@ from datetime import date
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 from price.card_books import CardBooks,CardBookInput,CardBookReview
+from price.card_match import match_cards
 from price.autopolicies import PolicyEngine,PolicyInput,PolicyReview,PolicyTruthCase,PolicyAction
-from price.models import AuthorityInput
+from price.models import AllocationInput,AuthorityInput
 from price.owner import OwnerView,CompanyFactsInput
 from price.ingestion import Ingestion
 from price.casework import Casework
@@ -22,6 +23,22 @@ EXPECTED=[{'account':'expense','side':'debit','amount':1000},{'account':'vat_inp
 def read(w,raw,key):
     upload(w,raw,key=key);reader=Ingestion(w.svc);reader.run_once(w.company);work=Casework(w.svc);work.refresh(w.owner,w.company)
     return work
+
+
+def test_approval_wins_over_merchant_and_date():
+    row = {'row': 2, 'values': {'date': '2026-01-01', 'gross': '500', 'reference': 'TEST', 'description': '시험점'}}
+    bank = {'kind': 'bank', 'id': 'b', 'date': '2026-01-01', 'description': '시험점', 'gross': 500, 'refs': set()}
+    invoice = {**bank, 'kind': 'invoice', 'id': 'i', 'date': '2026-01-02', 'refs': {'TEST'}}
+    assert match_cards([row], [bank, invoice])[0]['matched'] == {'kind': 'invoice', 'id': 'i'}
+
+
+@pytest.mark.parametrize('kind', ['bank', 'invoice', 'journal', 'card'])
+def test_duplicate_claims_remain_open_instead_of_using_same_record_twice(kind):
+    row = {'row': 2, 'values': {'date': '2026-01-01', 'gross': '500', 'description': '시험점'}}
+    item = {'kind': kind, 'id': 'a', 'date': '2026-01-01', 'description': '시험점', 'gross': 500, 'refs': set()}
+    results = match_cards([row, {**row, 'row': 3}], [item])
+    assert [r['status'] for r in results] == ['AMBIGUOUS', 'AMBIGUOUS']
+    assert match_cards([row], [item])[0]['matched']['id'] == 'a'
 
 
 def setup(w,*,reference='SYNTHETIC-01',merchant='1111111111'):
@@ -153,6 +170,19 @@ def test_two_workers_cannot_multiply_card_charge(w):
     engine.approve(w.reviewer,w.company,p['id'],CardBookReview(expected_revision=p['revision'],reason='독립 대조'))
     with ThreadPoolExecutor(max_workers=2) as pool:r=list(pool.map(lambda _:engine.post(w.owner,w.company,p['id']),range(2)))
     assert r[0]['id']==r[1]['id'] and account_net(w,'card_payable')==-1100
+
+
+def test_manual_bank_allocation_respects_card_charge_and_cancellation(w):
+    engine,plan,_,original=charge(w)
+    payment=w.tx(kind='bank',direction='payment',net=1100,tax=0)
+    def allocate(amount):
+        return w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=payment['id'],invoice_id=original['transaction_id'],amount=amount,reason='매입 대금'))
+    with pytest.raises(DomainError) as error:allocate(1)
+    assert error.value.code=='OVER_ALLOCATION'
+    cancellation(w,engine,plan,200)
+    assert allocate(200)['amount']==200
+    with pytest.raises(DomainError) as error:allocate(1)
+    assert error.value.code=='OVER_ALLOCATION'
 
 
 def test_invoice_already_settled_by_card_cannot_be_paid_again_by_bank(w):

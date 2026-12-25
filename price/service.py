@@ -6,8 +6,10 @@ import json
 import re
 import time
 from datetime import date
+from .accounts import ONE_DAY_ACCOUNTS
 from .auth import Actor, Auth
 from .db import Database, DomainError, canonical, digest, now, payload, uid
+from .journal_lineage import reversed_entries
 from .models import (TransactionInput, FactsInput, EvidenceCandidateLinkInput, EvidenceLinkConfirmInput,
                      EvidenceLinkUnlinkInput, JournalInput, PeriodInput, CoverageInput,
                      AllocationInput, BankFeeInput, AuthorityInput, CalculationInput, UserInput, ConsultInput)
@@ -208,6 +210,36 @@ class Service:
                           {"reason": reason, "revision": changed["revision"]})
             return changed
 
+    def correct_event_date(self, actor, company, ident, expected_revision, approval):
+        from .notion_finance_ingest import NS_APPROVAL
+        from .notion_finance_map import approval_date
+
+        with self.db.transaction() as c:
+            self.auth.guard(c, actor, company, WRITERS)
+            tx = self.db.active_transaction(c, company, ident)
+            keys = c.execute("SELECT external_id FROM external_ids WHERE company_id=? AND namespace=? AND object_id=?",
+                             (company, NS_APPROVAL, ident)).fetchall()
+            if tx["kind"] != "invoice" or len(keys) != 1 or keys[0][0] != approval:
+                raise DomainError("APPROVAL_MISMATCH", "계산서의 승인번호가 일치하지 않습니다.")
+            new = approval_date(approval).isoformat()
+            self._locked(c, company, tx["event_date"])
+            self._locked(c, company, new)
+            if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+                raise DomainError("POSTED_TRANSACTION", "이미 확정한 거래의 날짜는 바꿀 수 없습니다.")
+            if tx["revision"] != expected_revision:
+                raise DomainError("STALE_VERSION", "거래가 변경되었습니다. 다시 확인하세요.")
+            if new == tx["event_date"]:
+                return tx
+            changed = self.db.replace(c, company, "transaction", ident, {**tx, "event_date": new}, expected_revision)
+            self._supersede(c, company, ident)
+            detail: dict[str, object] = {"old": tx["event_date"], "new": new, "approval": approval,
+                                         "revision": changed["revision"]}
+            self.db.audit(c, company, actor.id, "transaction.event_date_corrected", ident, detail)
+            # The independent approval check tracks fact editors by this action.
+            self.db.audit(c, company, actor.id, "transaction.facts_updated", ident,
+                          {"revision": changed["revision"], "reason": "승인번호 기준 날짜 정정"})
+            return changed
+
     def update_facts(self, actor, company, ident, data: FactsInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)
@@ -220,6 +252,8 @@ class Service:
             TransactionInput.model_validate({k: values[k] for k in TransactionInput.model_fields})
             self._evidence_check(c, company, values["evidence_ids"])
             attached = set(values["evidence_ids"])
+            if not set(rec.get("bank_export_ids", [])) <= attached:
+                raise DomainError("CONFIRMED_EVIDENCE_PROTECTED", "통장 원본은 뺄 수 없습니다.", 409)
             links = values.get("evidence_links") or []
             protected = [x["evidence_id"] for x in links if x["status"] == "confirmed" and x["evidence_id"] not in attached]
             if protected:
@@ -233,7 +267,7 @@ class Service:
             return changed
     def _journal_snapshot(self, c, company):
         return [(row["id"], row["revision"], row["body"]) for row in c.execute(
-            "SELECT id, revision, body FROM objects WHERE company_id=? AND kind='journal' ORDER BY id", (company,))]
+            "SELECT id, revision, body FROM objects WHERE company_id=? AND kind='journal' AND json_extract(body,'$.state')='POSTED' ORDER BY id", (company,))]
 
     def _replace_evidence_link(self, c, company, ident, rec, links, expected_revision, evidence_ids=None):
         money = (rec["net"], rec["tax"], rec["gross"])
@@ -243,8 +277,9 @@ class Service:
         if evidence_ids is not None:
             values["evidence_ids"] = evidence_ids
         changed = self.db.replace(c, company, "transaction", ident, values, expected_revision)
+        self._supersede(c, company, ident)
         if (changed["net"], changed["tax"], changed["gross"]) != money or self._journal_snapshot(c, company) != journals:
-            raise DomainError("LEDGER_UNCHANGED_VIOLATION", "증빙 연결은 금액과 전표를 바꾸지 않습니다.")
+            raise DomainError("LEDGER_UNCHANGED_VIOLATION", "증빙 연결은 금액과 확정된 전표를 바꾸지 않습니다.")
         return changed
 
     def link_evidence_candidate(self, actor, company, ident, data: EvidenceCandidateLinkInput):
@@ -306,8 +341,10 @@ class Service:
         self._evidence_check(c, company, data["evidence_ids"], required=True)
         validate_lines(data["lines"])
         if transaction:
-            for j in self.db.list(c, company, "journal"):
-                if j.get("transaction_id") == transaction["id"] and j["state"] != "SUPERSEDED":
+            journals = self.db.list(c, company, "journal")
+            free = reversed_entries(journals) if transaction["kind"] == "bank" else ()  # cash that moved must stay bookable
+            for j in journals:
+                if j.get("transaction_id") == transaction["id"] and j["state"] != "SUPERSEDED" and j["id"] not in free:
                     raise DomainError("JOURNAL_EXISTS", "이 거래의 전표가 이미 있습니다.")
         record = {**data, "transaction_id": transaction["id"] if transaction else None,
                   "transaction_revision": transaction["revision"] if transaction else None,
@@ -338,13 +375,23 @@ class Service:
             tx = self.db.active_transaction(c, company, j["transaction_id"])
             if tx["revision"] != j["transaction_revision"]:
                 raise DomainError("SOURCE_CHANGED", "원거래가 변경되어 재검토가 필요합니다.")
-            if tx["currency"] != "KRW" or tx["related_party"] or tx["use_type"] in ("asset", "other"):
+            by_rule = tx.get("bank_nature", {}).get("value") in ONE_DAY_ACCOUNTS  # _assessment below demands the reviewed rule
+            if tx["currency"] != "KRW" or not by_rule and (tx["related_party"] or tx["use_type"] in ("asset", "other")):
                 raise DomainError("UNSUPPORTED_SOURCE", "이 거래는 전문 검토/지원 모듈이 필요합니다.")
-            if sum(l["amount"] for l in j["lines"] if l["side"] == "debit") != tx["gross"]:
+            if tx["kind"] == "bank":
+                incoming = tx["direction"] == "receipt"
+                amount = sum(l["amount"] if (l["side"] == "debit") == incoming else -l["amount"]
+                             for l in j["lines"] if l["account"] == "cash")
+            else:
+                amount = sum(l["amount"] for l in j["lines"] if l["side"] == "debit")
+            if amount != tx["gross"]:
                 raise DomainError("SOURCE_AMOUNT_MISMATCH", "전표 합계가 원거래 총액과 다릅니다.")
             assessment = self._assessment(c, company, tx)
             if assessment["questions"] or assessment["blockers"]:
                 raise DomainError("SOURCE_FACTS_UNRESOLVED", "원거래의 필수 사실/검토가 해결되지 않았습니다.")
+            basis = assessment.get("bank_basis", {})
+            if j.get("policy_id") != basis.get("policy_id") or any(j.get(k) != v for k, v in basis.items()):
+                raise DomainError("BANK_BASIS_CHANGED", "적용 규칙이나 자료가 바뀌었습니다. 다시 분석해 주세요.")
             normalize = lambda lines: sorted((x["account"], x["side"], x["amount"]) for x in lines)
             if normalize(j["lines"]) != normalize(assessment["lines"]):
                 raise DomainError("UNSUPPORTED_ACCOUNTING_OVERRIDE", "지원 거래의 검증 분개와 다릅니다. 임의 변경을 확정하지 않습니다.")
@@ -366,9 +413,93 @@ class Service:
             tx = self.db.active_transaction(c, company, journal["transaction_id"])
             contributors.add(tx["author"])
             contributors.update(row[0] for row in c.execute(
-                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded')",
+                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded','transaction.nature_answered','transaction.bank_detail_recorded')",
                 (company, tx["id"])))
+        if journal.get("bank_basis"):
+            contributors.add(self.db.get(c, company, "bank_rule", journal["policy_id"])["author"])
         return contributors
+
+    def allocations(self, c, company):
+        """Links in force. Undoing a bank entry releases its links, so the row can be booked again."""
+        return [a for a in self.db.list(c, company, "allocation") if not a.get("released_by")]
+
+    def booked(self, c, company):
+        """Transactions whose posted entry still stands."""
+        journals = self.db.list(c, company, "journal")
+        undone = reversed_entries(journals)
+        return {j["transaction_id"] for j in journals if j["state"] == "POSTED" and j.get("transaction_id") and j["id"] not in undone}
+
+    def _apply_reversal(self, c, company, reversal, journals):
+        """Keep the books consistent when an entry is undone, and when undoing a reversal brings one back."""
+        from .bank_entries import recorded_twice, reuses
+        from .card_books import invoice_card_settled
+        after = [{**j, "state": "POSTED"} if j["id"] == reversal["id"] else j for j in journals]
+        was, undone = reversed_entries(journals), reversed_entries(after)
+        standing = [j for j in after if j["state"] == "POSTED" and j["id"] not in undone]
+        booked = {j.get("transaction_id") for j in standing}
+        undone_by = {j["reversal_of"]: j["id"] for j in after if j["state"] == "POSTED" and j.get("reversal_of")}
+        for entry in (j for j in after if j["id"] in undone - was and j.get("transaction_id")):
+            ident = entry["transaction_id"]
+            if any(j.get("refund_of") == ident for j in standing):
+                raise DomainError("REFUND_STANDS", "환불 전표를 먼저 되돌려 주세요.")
+            links = self.allocations(c, company)
+            if any(a["invoice_id"] == ident and a["bank_id"] in booked for a in links) or invoice_card_settled(self.db, c, company, ident):
+                raise DomainError("INVOICE_SETTLED", "이 계산서의 결제 전표를 먼저 되돌려 주세요.")
+            for a in links:
+                if a["bank_id"] == ident:
+                    self.db.replace(c, company, "allocation", a["id"], {**a, "released_by": undone_by[entry["id"]]}, a["revision"])
+        for entry in (j for j in standing if j["id"] in was):
+            others = [j for j in standing if j["id"] != entry["id"]]
+            ident = entry.get("transaction_id")
+            rebooked = ident and (any(j.get("transaction_id") == ident for j in others) or any(a["bank_id"] == ident for a in self.allocations(c, company)))
+            if rebooked or reuses(entry, others) or recorded_twice(self, c, company, entry, others):
+                raise DomainError("BANK_REUSED", "그 사이 다른 거래로 장부에 반영한 자료입니다.")
+            targets = {}
+            if ident:
+                source = self.db.get(c, company, "transaction", ident)
+                if source["kind"] == "bank" and source["revision"] != entry["transaction_revision"]:
+                    raise DomainError("SOURCE_CHANGED", "되돌린 뒤 통장 거래의 내용이 바뀌었습니다. 새로 기록해 주세요.")
+                self._supersede(c, company, ident)
+                for a in self.db.list(c, company, "allocation"):
+                    if a.get("released_by") == undone_by[entry["id"]]:
+                        self.db.replace(c, company, "allocation", a["id"], {k: v for k, v in a.items() if k != "released_by"}, a["revision"])
+                        targets[a["invoice_id"]] = 0
+                self._check_settlement(c, company, ident, after)
+            if entry.get("card_book_id"):
+                basis = self.db.get(c, company, "card_book", entry["card_book_id"])["basis"]
+                if basis.get("invoice_transaction_id"):
+                    if basis["invoice_transaction_id"] not in booked:
+                        raise DomainError("PAYMENT_INVOICE_NOT_POSTED", "연결한 매출·매입을 먼저 장부에 반영해 주세요.")
+                    targets[basis["invoice_transaction_id"]] = basis["signed_card_debt"]
+            links = self.allocations(c, company)
+            for invoice_id, amount in targets.items():
+                if self.invoice_settled(c, company, invoice_id, links) + amount > self.db.get(c, company, "transaction", invoice_id)["gross"]:
+                    raise DomainError("OVER_ALLOCATION", "그 사이 다른 거래로 정산한 계산서입니다.")
+
+    def _check_settlement(self, c, company, bank_id, journals):
+        allocations = self.allocations(c, company)
+        targets = {a["invoice_id"] for a in allocations if a["bank_id"] == bank_id}
+        if not targets:
+            return
+        posted = [j for j in journals if j["state"] == "POSTED"]
+        undone = reversed_entries(posted)
+        active = [j for j in posted if j["id"] not in undone]
+        booked = {j.get("transaction_id") for j in active}
+        missing = targets - booked
+        opening = next((j for j in active if j.get("opening_batch_id")), None)
+        if missing and opening:
+            # Opening journals carry account totals, not individual invoice IDs.
+            bank = self.db.active_transaction(c, company, bank_id)
+            account, side, direction = ("receivable", "debit", "sale") if bank["direction"] == "receipt" else ("payable", "credit", "purchase")
+            prior = {t["id"] for t in self.db.list(c, company, "transaction")
+                     if t["direction"] == direction and t["event_date"] < opening["event_date"]}
+            balance = sum(l["amount"] if l["side"] == side else -l["amount"] for l in opening["lines"] if l["account"] == account)
+            payments = booked | {bank_id}
+            used = sum(a["amount"] for a in allocations if a["invoice_id"] in prior and a["bank_id"] in payments)
+            if used <= balance:
+                missing -= prior
+        if missing:
+            raise DomainError("PAYMENT_INVOICE_NOT_POSTED", "연결한 매출·매입을 먼저 장부에 반영해 주세요.")
 
     def transition_journal(self, actor, company, ident, action, expected, reason=""):
         with self.db.transaction() as c:
@@ -388,8 +519,14 @@ class Service:
                     raise DomainError("SELF_APPROVAL", "독립 승인 조건을 충족하지 않아 확정을 차단했습니다.", 403)
                 if not j.get("approved_by") or j["approval_hash"] != self.journal_hash(j) or j["approval_expires"] <= time.time():
                     raise DomainError("INVALID_APPROVAL", "승인이 없거나 변경·만료되었습니다.")
-                for other in self.db.list(c, company, "journal"):
-                    if other["id"] != ident and other["state"] == "POSTED" and j.get("transaction_id") and other.get("transaction_id") == j["transaction_id"]:
+                journals = self.db.list(c, company, "journal")
+                if j.get("reversal_of"):
+                    self._apply_reversal(c, company, j, journals)
+                if j.get("transaction_id"):
+                    self._check_settlement(c, company, j["transaction_id"], journals)
+                undone = reversed_entries(journals)
+                for other in journals:
+                    if other["id"] != ident and other["state"] == "POSTED" and other["id"] not in undone and j.get("transaction_id") and other.get("transaction_id") == j["transaction_id"]:
                         raise DomainError("DUPLICATE_POST", "같은 거래가 이미 확정되었습니다.")
             j["state"] = transitions[action][1]
             updated = self.db.replace(c, company, "journal", ident, j, expected)
@@ -417,37 +554,71 @@ class Service:
                 "evidence_ids": j["evidence_ids"], "lines": [{**x, "side": "credit" if x["side"] == "debit" else "debit"} for x in j["lines"]],
                 **({'current_period_activity':False} if j.get('current_period_activity') is False else {})}, reversal_of=ident)
 
-    def _assessment(self, c, company, tx):
+    def _assessment(self, c, company, tx, *, candidate=None):
         questions, blockers, lines = [], [], []
+        basis = {}
+        allocated = sum(a["amount"] for a in self.allocations(c, company) if a["bank_id"] == tx["id"]) if tx["kind"] == "bank" else 0
         if tx["currency"] != "KRW": blockers.append("외화 환산 모듈 미검증")
-        if tx["related_party"]: blockers.append("대표자·관련자 거래 전문 검토 필요")
-        if tx["use_type"] in ("asset", "other"): blockers.append("자산/비정형 거래 자동기장 범위 밖")
-        if not tx["business_purpose"]: questions.append("이 거래의 업무 목적을 확인해 주세요.")
-        if not tx["evidence_ids"]: questions.append("원본 증빙을 연결해 주세요.")
+        if allocated or tx.get("bank_nature", {}).get("value") not in ONE_DAY_ACCOUNTS:
+            if tx["related_party"]: blockers.append("대표자·관련자 거래 전문 검토 필요")
+            if tx["use_type"] in ("asset", "other"): blockers.append("자산/비정형 거래 자동기장 범위 밖")
+        if allocated and tx.get("bank_nature", {}).get("value") == "owner_related":
+            blockers.append("대표와 오간 돈이라고 답한 거래입니다. 계산서 대금이 맞으면 답을 먼저 고쳐 주세요.")
+        evidence = tx["evidence_ids"]
+        if tx["kind"] == "invoice" and evidence:
+            exports = {r[0] for r in c.execute(
+                "SELECT json_extract(detail,'$.evidence_id') FROM audit WHERE company_id=? AND action='transaction.bank_export_linked'",
+                (company,))}
+            evidence = set(evidence) - exports
+        if not evidence: questions.append("원본 증빙을 연결해 주세요.")
         if tx["kind"] == "invoice":
             if tx["tax_category"] == "unknown": questions.append("과세·면세·영세 구분을 확인해 주세요.")
             if tx["direction"] == "purchase" and tx["tax_category"] == "standard" and tx["deductible"] is None:
                 questions.append("이 매입세액의 공제 가능 여부와 근거를 확인해 주세요.")
+            purchase_account = "expense"
+            from .bank_entries import booked_by_rule
+            if booked_by_rule(self, c, company, tx):
+                blockers.append("같은 거래처의 같은 금액을 통장 거래로 이미 기록했습니다. 그 전표를 먼저 되돌려 주세요.")
+            # An event policy carries its own reviewed lines.
+            if tx["direction"] == "purchase" and tx["use_type"] == "expense" and tx["source"] != "policy-event":
+                from .bank_rules import BankRules
+                try:
+                    purchase_account, basis = BankRules(self).purchase(c, company, tx, candidate)
+                except DomainError as error:
+                    blockers.append(error.message)
         else:
-            allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == tx["id"])
-            if allocated + tx.get("bank_fee", 0) != tx["gross"]: questions.append("은행 거래를 청구 거래와 전액 대사해 주세요.")
+            if not allocated and tx.get("bank_nature"):
+                from .bank_entries import template
+                from .bank_rules import BankRules
+                try:
+                    basis = template(BankRules(self), c, company, tx, candidate)
+                    lines = basis.pop("lines")
+                except DomainError as error:
+                    blockers.append(error.message)
+            elif allocated + tx.get("bank_fee", 0) != tx["gross"]:
+                questions.append("은행 거래를 청구 거래와 전액 대사해 주세요.")
+        if not tx["business_purpose"] and (not tx.get("bank_nature") or allocated):
+            questions.append("이 거래의 업무 목적을 확인해 주세요.")
         if blockers or questions:
             return {"state": "BLOCKED_SCOPE" if blockers else "NEEDS_FACTS", "questions": questions, "blockers": blockers, "risk": "high" if blockers else "unknown", "lines": []}
+        if basis and tx["kind"] == "bank":
+            return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required",
+                    "lines": lines, "bank_basis": basis}
         def line(account, side, amount):
             if amount: lines.append({"account": account, "side": side, "amount": amount})
         if tx["direction"] == "sale":
             line("receivable", "debit", tx["gross"]); line("revenue", "credit", tx["net"]); line("vat_output", "credit", tx["tax"])
         elif tx["direction"] == "purchase":
             deductible = tx["deductible"] is True and tx["tax_category"] == "standard"
-            line("inventory" if tx["use_type"] == "resale" else "expense", "debit", tx["net"] if deductible else tx["gross"])
+            line("inventory" if tx["use_type"] == "resale" else purchase_account, "debit", tx["net"] if deductible else tx["gross"])
             if deductible: line("vat_input", "debit", tx["tax"])
             line("payable", "credit", tx["gross"])
         elif tx["direction"] == "receipt":
             line("cash", "debit", tx["gross"]); line("receivable", "credit", tx["gross"])
         else:
             fee = tx.get("bank_fee", 0)
-            line("payable", "debit", tx["gross"] - fee); line("expense", "debit", fee); line("cash", "credit", tx["gross"])
-        return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required", "lines": lines}
+            line("payable", "debit", tx["gross"] - fee); line("commission_expense", "debit", fee); line("cash", "credit", tx["gross"])
+        return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required", "lines": lines, **({"bank_basis": basis} if basis else {})}
 
     def analyze(self, actor, company, ident, expected_revision=None):
         with self.db.transaction() as c:
@@ -455,19 +626,33 @@ class Service:
             tx = self.db.active_transaction(c, company, ident)
             if expected_revision is not None and tx["revision"] != expected_revision:
                 raise DomainError("STALE_JOB", "작업 등록 후 거래가 변경되었습니다.")
-            for case in self.db.list(c, company, "case"):
-                if case.get("transaction_id") == ident and case.get("transaction_revision") == tx["revision"] and case["state"] != "SUPERSEDED":
-                    return {"case": case, "journal": self.db.get(c, company, "journal", case["journal_id"]) if case.get("journal_id") else None, "reused": True}
             result = self._assessment(c, company, tx)
+            free = reversed_entries(self.db.list(c, company, "journal")) if tx["kind"] == "bank" else ()
+            for case in self.db.list(c, company, "case"):
+                if case.get("transaction_id") == ident and case.get("transaction_revision") == tx["revision"] and case["state"] != "SUPERSEDED" and case.get("journal_id") not in free:
+                    if case["state"] != "CLOSED" and (case.get("bank_basis") != result.get("bank_basis") or any(
+                            case.get(k) != v for k, v in result.items() if k != "lines")):
+                        self._supersede(c, company, ident)
+                        break
+                    return {"case": case, "journal": self.db.get(c, company, "journal", case["journal_id"]) if case.get("journal_id") else None, "reused": True}
             journal = None
             if result["lines"]:
-                journal = self._new_journal(c, actor, company, {"event_date": tx["event_date"], "description": tx["business_purpose"], "lines": result["lines"], "evidence_ids": tx["evidence_ids"]}, transaction=tx)
+                from .bank_entries import choices
+                description = tx["business_purpose"] or choices(tx["direction"])[tx["bank_nature"]["value"]]
+                journal = self._new_journal(c, actor, company, {"event_date": tx["event_date"], "description": description,
+                    "lines": result["lines"], "evidence_ids": tx["evidence_ids"], **result.get("bank_basis", {})}, transaction=tx)
                 self._journal_valid(c, company, journal)
                 journal = self.db.replace(c, company, "journal", journal["id"], {**journal, "state": "VALIDATED"}, journal["revision"])
             case = self.db.create(c, company, "case", {"transaction_id": ident, "transaction_revision": tx["revision"], "event_date": tx["event_date"], "title": tx["counterparty"] + " · " + tx["external_id"], **{k: v for k, v in result.items() if k != "lines"}, "journal_id": journal["id"] if journal else None, "execution_mode": "deterministic_rules_not_llm", "author": actor.id})
             self.db.create(c, company, "agent_run", {"transaction_id": ident, "case_id": case["id"], "mode": "deterministic", "stages": ["case_manager", "evidence_bookkeeper", "scope_verifier", "proposal_validator"], "result": result["state"], "live_model_called": False})
             self.db.audit(c, company, actor.id, "transaction.analyzed", ident, {"case": case["id"], "result": result["state"]})
             return {"case": case, "journal": journal, "reused": False}
+
+    def invoice_settled(self, c, company, invoice_id, allocations):
+        from .card_books import invoice_card_settled
+        # Posted event payments already have an allocation with a source_link_id.
+        bank = sum(a["amount"] for a in allocations if a["invoice_id"] == invoice_id)
+        return bank + invoice_card_settled(self.db, c, company, invoice_id)
 
     def allocate(self, actor, company, data: AllocationInput):
         with self.db.transaction() as c:
@@ -477,18 +662,25 @@ class Service:
             self._locked(c, company, bank["event_date"])
             if bank["kind"] != "bank" or invoice["kind"] != "invoice" or (bank["direction"], invoice["direction"]) not in (("receipt", "sale"), ("payment", "purchase")) or bank["currency"] != invoice["currency"]:
                 raise DomainError("ALLOCATION_MISMATCH", "은행·청구 거래의 종류/방향/통화가 맞지 않습니다.")
-            allocations = self.db.list(c, company, "allocation")
+            if bank.get("bank_nature", {}).get("value") == "owner_related":
+                raise DomainError("OWNER_MONEY", "대표와 오간 돈이라고 답한 거래입니다. 계산서 대금이 맞으면 답을 먼저 고쳐 주세요.")
+            allocations = self.allocations(c, company)
             bank_total = sum(a["amount"] for a in allocations if a["bank_id"] == bank["id"])
-            inv_total = sum(a["amount"] for a in allocations if a["invoice_id"] == invoice["id"])
+            inv_total = self.invoice_settled(c, company, invoice["id"], allocations)
             if bank_total + data.amount > bank["gross"] - bank.get("bank_fee", 0) or inv_total + data.amount > invoice["gross"]:
                 raise DomainError("OVER_ALLOCATION", "배분 금액이 미대사 잔액을 초과합니다.")
-            if any(j.get("transaction_id") == bank["id"] and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+            if bank["id"] in self.booked(c, company):
                 raise DomainError("POSTED_BANK_IMMUTABLE", "확정 은행 전표의 배분은 정정 검토가 필요합니다.")
             rec = self.db.create(c, company, "allocation", {**data.model_dump(), "confirmed_by": actor.id})
             self.db.replace(c, company, "transaction", bank["id"], bank, bank["revision"])
             self._supersede(c, company, bank["id"])
             self.db.audit(c, company, actor.id, "reconciliation.allocated", rec["id"], {"amount": data.amount})
             return rec
+
+    def record_bank_nature(self, actor, company, ident, data):
+        from .bank_entries import answer_in
+        with self.db.transaction() as c:
+            return answer_in(self, c, actor, company, ident, data)
 
     def record_bank_fee(self, actor, company, ident, data: BankFeeInput):
         """Set aside the transfer fee the bank withdrew together with a payment, so the rest can be allocated to invoices."""
@@ -500,9 +692,9 @@ class Service:
                 raise DomainError("BANK_FEE_MISMATCH", "송금 수수료는 원화 출금 거래에만 기록합니다.")
             if data.amount >= bank["gross"]:
                 raise DomainError("BANK_FEE_MISMATCH", "송금 수수료는 출금액보다 작아야 합니다.")
-            if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+            if ident in self.booked(c, company):
                 raise DomainError("POSTED_BANK_IMMUTABLE", "확정 은행 전표의 수수료는 정정 검토가 필요합니다.")
-            allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == ident)
+            allocated = sum(a["amount"] for a in self.allocations(c, company) if a["bank_id"] == ident)
             if allocated + data.amount > bank["gross"]:
                 raise DomainError("OVER_ALLOCATION", "수수료와 배분 금액의 합이 출금액을 초과합니다.")
             changed = self.db.replace(c, company, "transaction", ident, {**payload(bank), "bank_fee": data.amount}, data.expected_revision)
@@ -545,8 +737,9 @@ class Service:
         extra = {t["source"] for t in txs} - set(p["required_sources"])
         if extra: blockers.append({"code": "UNDECLARED_SOURCES", "message": "기간에 선언하지 않은 수집원: " + ", ".join(sorted(extra))})
         posted_tx = {j.get("transaction_id") for j in journals if j["state"] == "POSTED"}
+        booked = self.booked(c, company)
         for t in txs:
-            if t["id"] not in posted_tx: blockers.append({"code": "UNPOSTED_TRANSACTION", "id": t["id"], "message": t["counterparty"] + " 미확정 거래"})
+            if t["id"] not in posted_tx or t["kind"] == "bank" and t["id"] not in booked: blockers.append({"code": "UNPOSTED_TRANSACTION", "id": t["id"], "message": t["counterparty"] + " 미확정 거래"})
         for j in journals:
             if j["state"] not in ("POSTED", "SUPERSEDED"): blockers.append({"code": "PENDING_JOURNAL", "id": j["id"], "message": "검토/확정 대기 전표"})
         for x in cases: blockers.append({"code": "OPEN_CASE", "id": x["id"], "message": x["title"] + " · " + x["state"]})

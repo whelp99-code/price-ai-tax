@@ -11,7 +11,7 @@ ALIASES={
  '현금':'cash','보통예금':'cash','당좌예금':'cash','현금및현금성자산':'cash',
  '매출채권':'receivable','외상매출금':'receivable','매입채무':'payable','외상매입금':'payable',
  '상품':'inventory','제품':'inventory','원재료':'inventory','재고자산':'inventory',
- '부가세대급금':'vat_input','부가세예수금':'vat_output','자본금':'equity','이익잉여금':'equity',
+ '부가세대급금':'vat_input','부가세예수금':'vat_output','자본금':'equity','이익잉여금':'equity','결손금':'equity','이월결손금':'equity','미처리결손금':'equity',
  '선급비용':'prepaid_expense','유형자산':'fixed_asset','비품':'fixed_asset','기계장치':'fixed_asset',
  '감가상각누계액':'accumulated_depreciation','미수수익':'accrued_income','미지급비용':'accrued_expense',
  '예수금':'withholding_payable','미수금':'other_receivable','미지급금':'other_payable'

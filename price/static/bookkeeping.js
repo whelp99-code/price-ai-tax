@@ -3,7 +3,7 @@ const qs=s=>document.querySelector(s);
 let session=null,company='',fetchSequence=0;
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=String(text);if(cls)el.className=cls;return el;}
 function control(label,handler){const b=node('button',label,'quiet');b.type='button';b.addEventListener('click',async()=>{b.disabled=true;qs('#books-error').textContent='';try{await handler();}catch(e){qs('#books-error').textContent=e.message;}finally{b.disabled=false;}});return b;}
-async function api(path,body){const options={credentials:'same-origin'};if(body!==undefined){options.method='POST';options.headers={'content-type':'application/json','x-csrf-token':session.csrf};options.body=JSON.stringify(body);}const result=await fetch('/api/companies/'+encodeURIComponent(company)+path,options);const value=await result.json();if(!result.ok)throw new Error(value.message||'요청을 처리하지 못했습니다.');return value;}
+async function api(path,body){const options={credentials:'same-origin'};if(body!==undefined){options.method='POST';options.headers={'content-type':'application/json','x-csrf-token':session.csrf};options.body=JSON.stringify(body);}const result=await sessionFetch('/api/companies/'+encodeURIComponent(company)+path,options);const value=await result.json();if(!result.ok)throw new Error(value.message||'요청을 처리하지 못했습니다.');return value;}
 function reason(){const value=qs('#books-reason').value.trim();if(!value)throw new Error('검토 사유를 입력하세요.');return value;}
 function section(title){const s=node('section',undefined,'panel');s.append(node('h2',title));qs('#books-content').append(s);return s;}
 function detail(value){qs('#books-detail-text').textContent=JSON.stringify(value,null,2);qs('#books-details').showModal();}

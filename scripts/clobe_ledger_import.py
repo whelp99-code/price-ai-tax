@@ -9,10 +9,13 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import sys
 from datetime import date
 from pathlib import Path
 
-from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, pending_count, plan_bank, plan_invoices
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from price.clobe_ledger import (apply_plan, bank_pages, cancelled_after_recording, ledger_state,
+                                link_bank_pages, pending_count, plan_bank, plan_invoices)
 from price.db import Database
 from price.owner_decisions import load_decisions
 
@@ -44,7 +47,11 @@ def main() -> None:
     db = Database(path)
     company, actor = _ingest.owner_actor(db)
     recorded, approvals = ledger_state(db, company)
-    bank = plan_bank(read_export(args.export_dir, "tx-*.json"), recorded, args.after, load_decisions(args.decisions))
+    pages = {p.name: p.read_bytes() for p in sorted(args.export_dir.glob("tx-*.json")) if ".details." not in p.name}
+    if not pages:
+        raise SystemExit("no bank export")
+    bank = plan_bank((row for raw in pages.values() for row in json.loads(raw)["content"]),
+                     recorded, args.after, load_decisions(args.decisions))
     invoices = plan_invoices(read_export(args.export_dir, "inv-*.json"), approvals, args.after)
     totals: dict[str, dict[str, int]] = {}
     for draft, _approval in (*bank.drafts, *invoices.drafts):
@@ -60,12 +67,13 @@ def main() -> None:
         "advances": [[str(draft.event_date), draft.gross] for draft, _ in bank.drafts if draft.use_type == "other"],
     }
     if args.apply:
-        if result["pending"] or eligible:
+        if result["pending"] or eligible or bank_pages(db, company, pages):
             result["backup"] = str(_ingest.backup_sqlite(path, args.backup_dir))
             result.update(apply_plan(db, actor, company, (bank, invoices)))
+            result["bank_links"] = link_bank_pages(db, actor, company, pages)
             conflicts = []  # apply_plan reports the current ledger's conflicts instead.
         else:
-            result.update(created=0, unchanged=len(bank.drafts) + len(invoices.drafts))
+            result.update(created=0, unchanged=len(bank.drafts) + len(invoices.drafts), bank_links=0)
         result["applied"] = True
     result["conflicts"] = [*invoices.conflicts, *conflicts]
     print(json.dumps(result, ensure_ascii=False))

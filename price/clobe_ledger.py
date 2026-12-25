@@ -6,7 +6,10 @@ same transaction appears in Notion later. Does not create journals.
 """
 from __future__ import annotations
 
+import base64
+import json
 import re
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -41,6 +44,60 @@ class ClobePlan:
     skipped: list[dict[str, Any]] = field(default_factory=list)
     conflicts: list[dict[str, Any]] = field(default_factory=list)
     named_originals: dict[str, tuple[int, int, str]] = field(default_factory=dict)
+
+
+def bank_pages(db, company, pages):
+    """Link legacy movements only when the complete exact group belongs to one page."""
+    with db.connect() as c:
+        rows = [t for t in db.list(c, company, 'transaction') if t['kind'] == 'bank']
+        posted = {j.get('transaction_id') for j in db.list(c, company, 'journal') if j['state'] == 'POSTED'}
+        direct = {r['object_id']: r['external_id'] for r in c.execute(
+            'SELECT object_id,external_id FROM external_ids WHERE company_id=? AND namespace=?', (company, NS_CLOBE))}
+    by_key = defaultdict(dict)
+    legacy = defaultdict(list)
+    for t in rows:
+        if t['id'] not in direct and t['source'] == 'notion':
+            legacy[t['direction'], t['gross'], date.fromisoformat(t['event_date'])].append(t)
+    known = set(direct.values())
+    for name, raw in pages.items():
+        for item in json.loads(raw)['content']:
+            key = 'clobe-tx:' + str(item['transactionId'])
+            by_key[_bank_facts(item)][key] = (name, item.get('transactionDescription') or '')
+    links = defaultdict(list)
+    for t in rows:
+        # A rolling export changes daily. One page per row is enough, and relinking would discard drafts.
+        if t['id'] in posted or t.get('bank_export_ids'):
+            continue
+        facts = t['direction'], t['gross'], date.fromisoformat(t['event_date'])
+        source = by_key[facts].get(direct.get(t['id']))
+        if not source and t in legacy[facts]:
+            group = [v for k, v in by_key[facts].items() if k not in known]
+            if len(group) == len(legacy[facts]) and len({v[0] for v in group}) == 1:
+                source = group[0] if len(group) == 1 else (group[0][0], '')
+        if source:
+            name, memo = source
+            links[name].append((t, memo))
+    return links
+
+
+def link_bank_pages(db, actor, company, pages):
+    svc = Service(db)
+    links = bank_pages(db, company, pages)
+    for name, group in links.items():
+        blob = svc.upload_evidence(actor, company, name, base64.b64encode(pages[name]).decode())
+        with db.transaction() as c:
+            svc.auth.guard(c, actor, company, ('owner', 'preparer'))
+            for tx, memo in group:
+                svc._locked(c, company, tx['event_date'])
+                if any(j.get('transaction_id') == tx['id'] and j['state'] == 'POSTED' for j in db.list(c, company, 'journal')):
+                    raise DomainError('POSTED_BANK_IMMUTABLE', '이미 장부에 반영된 거래입니다.')
+                ids = sorted(set(tx['evidence_ids']) | {blob['id']})
+                body = {**tx, 'evidence_ids': ids, 'bank_export_ids': [blob['id']], 'memo': memo}
+                db.replace(c, company, 'transaction', tx['id'], body, tx['revision'])
+                svc._supersede(c, company, tx['id'])
+                db.audit(c, company, actor.id, 'transaction.bank_export_linked', tx['id'],
+                         {'evidence_id': blob['id'], 'sha256': blob['sha256'], 'scope': 'cash_only'})
+    return sum(map(len, links.values()))
 
 
 def _won(value: Any) -> int:
