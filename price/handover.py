@@ -78,8 +78,9 @@ def handover(svc, actor, company, month):
                     if row[0] in ids]
         svc.db.audit(c, company, actor.id, 'handover.exported', company, span)
 
-    notice = '모든 확정 전표에 외부 검토자 승인이 있습니다.' if reviewed else '아직 독립 검토를 받지 않았습니다'
-    intro = f"""<strong>{notice}</strong><h1>{escape(name)} · {summary['month']} 장부 검토 자료</h1>
+    approval = '모든 확정 전표를 작성자가 아닌 검토자 계정이 승인했습니다.' if reviewed else '검토자 계정이 승인하지 않은 확정 전표가 있거나 확정 전표가 없습니다.'
+    intro = f"""<strong>외부 전문가의 독립 검토가 확인되지 않았습니다</strong><h1>{escape(name)} · {summary['month']} 장부 검토 자료</h1>
+    <p>{approval}</p>
     <p>{span['start']} ~ {span['end']} · 세금 신고서가 아닙니다. 세무 조정과 신고는 별도입니다.</p>
     <p>시산표와 재무상태는 월말까지 확정한 전표 누계입니다. 손익과 입출금은 이달 활동만 집계하며
     회사 계좌 간 이동은 외부 입출금에서 제외합니다. 단위는 원이며 외화 거래는 원래 통화를 표시합니다.</p>

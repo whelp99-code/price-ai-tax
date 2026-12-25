@@ -116,7 +116,7 @@ def test_handover_neutralizes_cells_and_escapes_html(web, w):
     assert response.headers['content-type'] == 'application/zip'
     with ZipFile(io.BytesIO(response.content)) as z:
         html = z.read('index.html').decode()
-        assert '아직 독립 검토를 받지 않았습니다' in html and '세금 신고서가 아닙니다' in html
+        assert '외부 전문가의 독립 검토가 확인되지 않았습니다' in html and '세금 신고서가 아닙니다' in html
         assert '<script>' not in html and '&lt;script&gt;' in html
         for name in z.namelist():
             if name.endswith('.csv'):
@@ -133,7 +133,9 @@ def test_handover_reviewer_required_for_every_cumulative_journal(web, w):
     w.post(w.tx(event_date='2026-10-01'))
     url = path+'/owner/handover.zip?month=2026-09'
     with ZipFile(io.BytesIO(client.get(url).content)) as z:
-        assert '아직 독립 검토를 받지 않았습니다' not in z.read('index.html').decode()
+        html = z.read('index.html').decode()
+        # A reviewer account is not proof of an outside person, so the notice stays.
+        assert '외부 전문가의 독립 검토가 확인되지 않았습니다' in html and '작성자가 아닌 검토자 계정이 승인했습니다' in html
         rows = list(csv.reader(io.StringIO(z.read('trial.csv').decode('utf-8-sig'))))
         assert sum(int(row[1]) for row in rows[1:]) == 2200
         assert min(int(row[3]) for row in rows[1:]) < 0
@@ -141,7 +143,8 @@ def test_handover_reviewer_required_for_every_cumulative_journal(web, w):
     with w.db.transaction() as c:
         c.execute("UPDATE memberships SET role='owner' WHERE user_id=?", (w.reviewer.id,))
     with ZipFile(io.BytesIO(client.get(url).content)) as z:
-        assert '아직 독립 검토를 받지 않았습니다' in z.read('index.html').decode()
+        html = z.read('index.html').decode()
+        assert '외부 전문가의 독립 검토가 확인되지 않았습니다' in html and '작성자가 아닌 검토자 계정이 승인했습니다' not in html
 
 
 @pytest.mark.parametrize('route', ['monthly-close', 'handover.zip'])
