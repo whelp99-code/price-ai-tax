@@ -348,6 +348,20 @@ def create_app(
     @app.get(prefix + "/audit")
     def audit(company: str, a: Actor = Depends(actor)): return svc.audit_report(a, company)
 
+    @app.get(prefix + "/owner/monthly-close")
+    def monthly_close(company: str, month: str, a: Actor = Depends(actor)):
+        from .monthly_close import monthly
+        with db.connect() as c:
+            c.execute("BEGIN")
+            return monthly(svc, c, a, company, month)[0]
+
+    @app.get(prefix + "/owner/handover.zip")
+    def monthly_handover(company: str, month: str, a: Actor = Depends(actor)):
+        from .handover import handover
+        archive = handover(svc, a, company, month)
+        return Response(archive, media_type="application/zip", headers={
+            "Content-Disposition": f"attachment; filename=price-{month}.zip"})
+
     @app.get(prefix + "/export")
     def export(company: str, a: Actor = Depends(actor)):
         from .service import PUBLIC_KINDS
