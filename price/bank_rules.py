@@ -38,8 +38,8 @@ class BankRule(UploadInput):
             raise ValueError('상대방을 확인하세요.')
         if one_day and self.effective_from != self.effective_to:
             raise ValueError('이 거래는 하루씩 검토하세요.')
-        allowed = one_day or {FIXED[self.nature]} if self.nature in FIXED else EXPENSE_ACCOUNTS - {
-            'payroll_expense', 'social_insurance_expense', 'depreciation_expense', 'asset_disposal_loss', 'cost_of_sales'}
+        allowed = one_day or ({FIXED[self.nature]} if self.nature in FIXED else EXPENSE_ACCOUNTS - {
+            'payroll_expense', 'social_insurance_expense', 'depreciation_expense', 'asset_disposal_loss', 'cost_of_sales'})
         if self.account not in allowed or self.effective_from > self.effective_to:
             raise ValueError('규칙의 계정과 적용기간을 확인하세요.')
         if len(set(self.authority_ids)) != len(self.authority_ids):
