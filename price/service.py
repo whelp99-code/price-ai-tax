@@ -8,6 +8,7 @@ import time
 from datetime import date
 from .auth import Actor, Auth
 from .db import Database, DomainError, canonical, digest, now, payload, uid
+from .journal_lineage import reversed_entries
 from .models import (TransactionInput, FactsInput, EvidenceCandidateLinkInput, EvidenceLinkConfirmInput,
                      EvidenceLinkUnlinkInput, JournalInput, PeriodInput, CoverageInput,
                      AllocationInput, BankFeeInput, AuthorityInput, CalculationInput, UserInput, ConsultInput)
@@ -417,8 +418,8 @@ class Service:
         if not targets:
             return
         posted = [j for j in journals if j["state"] == "POSTED"]
-        reversed_ids = {j.get("reversal_of") for j in posted}
-        active = [j for j in posted if j["id"] not in reversed_ids]
+        undone = reversed_entries(posted)
+        active = [j for j in posted if j["id"] not in undone]
         booked = {j.get("transaction_id") for j in active}
         missing = targets - booked
         opening = next((j for j in active if j.get("opening_batch_id")), None)
@@ -568,8 +569,11 @@ class Service:
 
     def invoice_settled(self, c, company, invoice_id, allocations):
         from .card_books import invoice_card_settled
+        journals = self.db.list(c, company, "journal")
+        undone = reversed_entries(journals)
+        returned = {j["transaction_id"] for j in journals if j["id"] in undone}
         # Posted event payments already have an allocation with a source_link_id.
-        bank = sum(a["amount"] for a in allocations if a["invoice_id"] == invoice_id)
+        bank = sum(a["amount"] for a in allocations if a["invoice_id"] == invoice_id and a["bank_id"] not in returned)
         return bank + invoice_card_settled(self.db, c, company, invoice_id)
 
     def allocate(self, actor, company, data: AllocationInput):

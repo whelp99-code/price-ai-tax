@@ -116,12 +116,12 @@ def test_bank_questions_owner_only(w: World, bank_client):
     assert bank_client.post("bank-questions", json=body).status_code == 403
 
 
-def test_passwordless_login_never_verifies_even_with_password(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_passwordless_session_must_step_up(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRICE_LOGIN_DISABLED", "1")
     with w.db.transaction() as c:
         c.execute("UPDATE memberships SET role='viewer' WHERE user_id=?", (w.other_owner.id,))
     with TestClient(create_app(w.db.path), base_url="http://127.0.0.1") as client:
-        login = client.post("/api/login", json={"username": w.owner.username, "password": PASSWORD})
+        login = client.post("/api/login", json={})
         headers = {"x-csrf-token": login.json()["csrf"]}
         url = f"/api/companies/{w.company}/users"
         assert client.post(url, headers=headers, json={}).json()["code"] == "STEP_UP_REQUIRED"

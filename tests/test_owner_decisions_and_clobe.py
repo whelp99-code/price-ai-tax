@@ -109,7 +109,7 @@ def test_bank_cli_links_original_pages_to_existing_and_new_rows_once(ledger, tmp
         assert db.verify_audit(c, company)['valid']
     # Tomorrow's export has different bytes; rows that already carry a bank page must not move.
     (tmp_path / 'tx-1.json').write_text(json.dumps({'content': [*rows, _tx(73, '2026-11-23', 700, out=100)]}))
-    third = json.loads(subprocess.check_output(command))
+    third = json.loads(subprocess.check_output([*command[:-1], str(tmp_path / 'next-day')]))
     assert (third['created'], third['bank_links']) == (1, 1)
     assert [t for t in _bodies(ledger) if t['id'] in {b['id'] for b in before}] == before
 
@@ -137,6 +137,17 @@ def test_correction_rejects_stale_decision_before_import(ledger, correction_cli)
     before = _bodies(ledger)
     selected = {x["row"]: x["token"] for x in correction_cli()["changes"]}
     selected["clobe-tx:9"] = "obsolete"
+    with pytest.raises(subprocess.CalledProcessError):
+        correction_cli(selected)
+    assert _bodies(ledger) == before
+
+
+def test_correction_refuses_everything_when_a_selected_row_is_no_longer_proposed(ledger, correction_cli):
+    db, company, actor = ledger
+    selected = {x["row"]: x["token"] for x in correction_cli()["changes"]}
+    first, = [x for x in _bodies(ledger) if x["external_id"] == "notion-page:first"]
+    Service(db).cancel_transaction(actor, company, first["id"], first["revision"], "합성 취소")
+    before = _bodies(ledger)
     with pytest.raises(subprocess.CalledProcessError):
         correction_cli(selected)
     assert _bodies(ledger) == before

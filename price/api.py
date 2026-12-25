@@ -164,11 +164,13 @@ def create_app(
     async def login(request: Request):
         server = request.scope.get("server") or ("", None)
         server_host = server[0] if isinstance(server, (list, tuple)) and server else ""
-        if passwordless_login_permitted(request.url.hostname, str(server_host)):
+        raw = await request.body()
+        # Named credentials are always checked, so a reviewer can sign in on the owner's machine.
+        if raw.strip() in (b"", b"null", b"{}") and passwordless_login_permitted(request.url.hostname, str(server_host)):
             token, actor = svc.auth.issue_sole_owner_session()
             return session_response(token, actor)
         try:
-            payload = json.loads(await request.body() or b"null")
+            payload = json.loads(raw or b"null")
         except json.JSONDecodeError:
             return JSONResponse({"code": "VALIDATION_ERROR", "message": "입력 형식을 확인하세요."}, status_code=422)
         try:
