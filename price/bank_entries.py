@@ -164,7 +164,9 @@ def open_invoice(service, c, company, bank):
 
 
 def rule_booked(service, c, company, journals):
-    rows = {t['id']: t for t in service.db.list(c, company, 'transaction') if t['kind'] == 'bank'}
+    # Owner money is a loan or an advance, so it never stands for an invoice.
+    rows = {t['id']: t for t in service.db.list(c, company, 'transaction')
+            if t['kind'] == 'bank' and t.get('bank_nature', {}).get('value') != 'owner_related'}
     return [rows[j['transaction_id']] for j in journals if j.get('bank_basis') and j.get('transaction_id') in rows]
 
 
@@ -198,7 +200,7 @@ def template(rules, c, company, tx, candidate):
                          'own_transfer': '회사 계좌 사이 이체를 확인해 주세요.'}.get(nature, '전문 검토 필요'))
     if (nature in COMMON and nature not in ONE_DAY_ACCOUNTS) or tx.get('bank_fee'):
         raise review
-    if open_invoice(service, c, company, tx):
+    if nature != 'owner_related' and open_invoice(service, c, company, tx):
         raise DomainError('INVOICE_OPEN', '이 거래처에 정산하지 않은 계산서가 있습니다. 먼저 계산서와 연결해 주세요.')
     evidence = list(tx['evidence_ids'])
     if detail:

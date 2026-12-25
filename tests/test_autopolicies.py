@@ -463,3 +463,21 @@ def test_an_invoice_link_does_not_replace_the_rule_for_owner_money(w, answered_f
         assert result['journal'] is None and result['case']['state'] == 'BLOCKED_SCOPE'
         say('invoice_settlement')
     assert w.post(tx)['state'] == 'POSTED'
+
+
+def test_owner_money_and_an_invoice_of_the_same_party_do_not_block_each_other(w):
+    invoice = w.tx()
+    tx = w.tx(kind='bank', direction='receipt', net=1100, tax=0)
+    tx = w.svc.record_bank_nature(w.owner, w.company, tx['id'], NatureAnswer(expected_revision=1, value='owner_related'))
+    engine = BankRules(w.svc)
+    authority = w.svc.add_authority(w.owner, w.company, AuthorityInput.model_validate(dict(
+        title='Synthetic', url='https://www.law.go.kr', effective_from='2020-01-01', effective_to='2099-12-31', excerpt='Synthetic only.', kind='sample')))
+    w.svc.review_authority(w.reviewer, w.company, authority['id'], 1, 'synthetic authority')
+    rule = engine.create(w.owner, w.company, dict(name='synthetic', nature='owner_related', direction='receipt', party=tx['counterparty'], account='owner_loan',
+        amount_limit=1100, effective_from=tx['event_date'], effective_to=tx['event_date'], authority_ids=[authority['id']]))
+    assert w.analyze(tx)['case']['blockers'] == ['전문 검토 필요']
+    case = PolicyTruthCase.model_validate(dict(event_id=tx['id'], expected_lines=[entry('cash', 'debit'), entry('owner_loan', 'credit')]))
+    engine.review(w.reviewer, w.company, rule['id'], PolicyReview(expected_revision=1, cases=[case], reason='synthetic truth'))
+    engine.activate(w.owner, w.company, rule['id'], PolicyAction(expected_revision=2, reason='trial'))
+    assert w.post(tx)['state'] == 'POSTED'
+    assert w.post(invoice)['state'] == 'POSTED'
