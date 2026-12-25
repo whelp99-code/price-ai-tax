@@ -189,6 +189,9 @@ class Uploads:
                     doc_id = existing[0]
                 else:
                     scan = inspect_document(item.filename, raw)
+                    if scan['mime'] in ('text/csv', 'text/plain'):
+                        from .source_payroll import payroll_header
+                        payroll_header(raw.decode(scan['encoding']))
                     ts, doc_id = now(), uid('document')
                     blob = c.execute('SELECT id FROM blobs WHERE company_id=? AND sha256=?', (company, item.sha256)).fetchone()
                     blob_id = blob[0] if blob else uid('evidence')

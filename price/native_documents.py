@@ -92,7 +92,11 @@ def company_document(text: str, source_format='text') -> dict | None:
 
 def parse_text_document(raw: bytes) -> dict:
     from .source_tables import parse_source_table
+    from .source_payroll import parse_payroll
     text, encoding = text_decode(raw)
+    payroll = parse_payroll(text)
+    if payroll:
+        return payroll
     company = company_document(text)
     return {**company,'encoding':encoding} if company else parse_source_table(raw)
 

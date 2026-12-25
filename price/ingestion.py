@@ -53,6 +53,7 @@ class Ingestion:
             if not current or current['state'] != 'RUNNING' or current['lease_token'] != job['lease_token'] or current['lease_until'] < int(time.time()):
                 return {'processed': True, 'id': job['id'], 'state': 'LEASE_LOST', 'committed': False}
             active = c.execute("SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.company_id=? AND m.user_id=? AND m.role IN ('owner','preparer','reviewer') AND u.disabled=0", (job['company_id'], job['requested_by'])).fetchone()
+            records = result.get('records', []) if active else []
             if not active:
                 result = {'state': 'PERMISSION_REVIEW', 'records': [], 'issues': [{'code': 'UPLOAD_AUTHORIZATION_REVOKED'}]}
             conflicts = self._ownership_conflicts(c, job['company_id'], result) if result.get('state') == 'NORMALIZED' else []
@@ -61,11 +62,21 @@ class Ingestion:
             if result.get('state') not in ('NORMALIZED', 'VALIDATION_REQUIRED', 'FORMAT_REVIEW', 'READ_FAILED', 'PERMISSION_REVIEW', 'COMPANY_REVIEW', 'NO_ACTIVITY_REPORTED'):
                 raise DomainError('INVALID_READER_RESULT', '자료 처리 결과 형식이 올바르지 않습니다.')
             document = c.execute('SELECT * FROM upload_documents WHERE company_id=? AND id=?', (job['company_id'], job['document_id'])).fetchone()
-            records = result.get('records', [])
             from .extractions import generation_of, save_snapshot
             generation = generation_of(document)
             ids, case_ids, published = [], [], []
             for record in records:
+                if record['kind'] == 'payroll_record':
+                    payroll_id = 'payroll_' + digest({'document': document['id'], 'row': record['row']})
+                    payroll = {**record['values'], 'document_id': document['id'], 'validation': result['state']}
+                    existing = c.execute("SELECT body FROM objects WHERE company_id=? AND kind='payroll_record' AND id=?",
+                                         (job['company_id'], payroll_id)).fetchone()
+                    if not existing:
+                        self.db.create(c, job['company_id'], 'payroll_record', payroll, ident=payroll_id)
+                    elif json.loads(existing['body']) != payroll:
+                        raise DomainError('PAYROLL_CHANGED', '다시 읽은 급여 내용이 달라 확인이 필요합니다.')
+                    published.append({**record, 'id': payroll_id})
+                    continue
                 ident = 'source_' + digest({'document': document['id'], 'parser': result.get('parser_version'), 'row': record['row'], **({'sheet': record['sheet']} if record.get('sheet') else {}), **({'generation': generation} if generation > 1 else {})})
                 body = {**record, 'document_id': document['id'], 'evidence_id': document['blob_id'], 'source_hash': document['sha256'],
                         'parser_version': result.get('parser_version'), 'validation': result['state'], 'generation': generation, 'lifecycle': 'CURRENT'}

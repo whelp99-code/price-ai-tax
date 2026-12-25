@@ -13,7 +13,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from .ingest_safety import text_decode, MAX_TEXT_CELL
 
-PARSER_VERSION = 'korean-source-table/4'
+PARSER_VERSION = 'korean-source-table/5'
 MAX_ROWS = 20_000
 MAX_COLUMNS = 128
 MAX_CELLS = 500_000
@@ -58,6 +58,12 @@ def header_key(value: str) -> str:
 
 
 LOOKUP = {header_key(alias): field for field, aliases in ALIASES.items() for alias in aliases}
+LOOKUP.update({header_key(label): field for label, field in {
+    'usedDate': 'date', 'usedAt': 'date', 'cardNo': 'card', 'approvalNo': 'reference',
+    'memberStoreName': 'description', 'memberStoreCorpNo': 'counterparty_id',
+    'totalAmount': 'gross', 'usedKrwAmount': 'gross', 'cancelType': 'status',
+    'canceledKrwAmount': 'cancelled_amount',
+}.items()})
 
 
 def amount(value: str, *, blank_zero=False) -> str | None:
@@ -79,7 +85,7 @@ def amount(value: str, *, blank_zero=False) -> str | None:
 def date_value(value: str) -> str:
     value = unicodedata.normalize('NFKC', value).strip()
     value = value.replace('년', '-').replace('월', '-').replace('일', '').strip()
-    candidates = ('%Y-%m-%d', '%Y.%m.%d', '%Y/%m/%d', '%Y%m%d',
+    candidates = ('%Y-%m-%d', '%Y.%m.%d', '%Y/%m/%d', '%Y%m%d', '%Y-%m-%dT%H:%M:%S',
                   '%Y-%m-%d %H:%M:%S', '%Y.%m.%d %H:%M:%S', '%Y/%m/%d %H:%M:%S',
                   '%Y-%m-%d %H:%M', '%Y.%m.%d %H:%M', '%Y/%m/%d %H:%M')
     for fmt in candidates:
@@ -166,6 +172,8 @@ def parse_source_table(raw: bytes) -> Mapping[str, object]:
     delimiter, header_index, header, (kind, fields) = chosen
     prefix = '\n'.join(text.splitlines()[:header_index + 1])
     metadata = _metadata(prefix)
+    if kind == 'card_transactions' and header[fields['gross']] == 'usedKrwAmount':
+        metadata['currency'] = 'KRW'
     if any('(원)' in label or '(KRW)' in label.upper() for label in header):
         metadata.setdefault('currency', 'KRW')
     records, issues, controls, omitted = [], [], [], []
@@ -271,6 +279,16 @@ def parse_source_table(raw: bytes) -> Mapping[str, object]:
                 else:
                     if values.get('gross') is None:
                         raise ValueError('CARD_AMOUNT_MISSING')
+                    status = (values.get('status') or '').upper()
+                    if status in ('FULL_CANCEL', 'PARTIAL_CANCEL'):
+                        cancelled = Decimal(amount(raw_fields.get('cancelled_amount', '')) or '0')
+                        original = Decimal(values['gross'])
+                        if not 0 < cancelled <= original or cancelled != cancelled.to_integral_value() or (
+                                (status == 'FULL_CANCEL') != (cancelled == original)):
+                            raise ValueError('CARD_CANCELLATION_REVIEW')
+                        values['gross'] = str(-cancelled)
+                    elif status in ('취소', '승인취소', '환불', 'CANCEL', 'REFUND', 'Y'):
+                        values['gross'] = str(-abs(Decimal(values['gross'])))
                     values['tax'] = None
                     values['tax_inferred'] = False
                     values['direction'] = 'card_event'
