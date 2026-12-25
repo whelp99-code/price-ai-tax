@@ -134,7 +134,7 @@ def test_bank_fee_splits_payment_and_caps_allocation(w):
     w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=10000,reason='공급가 지급'))
     journal=w.analyze(bank)['journal']
     assert journal['state']=='VALIDATED'
-    assert [(x['account'],x['side'],x['amount']) for x in journal['lines']]==[('payable','debit',10000),('expense','debit',500),('cash','credit',10500)]
+    assert [(x['account'],x['side'],x['amount']) for x in journal['lines']]==[('payable','debit',10000),('commission_expense','debit',500),('cash','credit',10500)]
 
 def test_bank_fee_recorder_cannot_approve_the_journal(w):
     bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500,tax_category='unknown')

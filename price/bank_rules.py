@@ -1,4 +1,4 @@
-"""Reviewed, company-scoped rules for unallocated cash movements."""
+"""Reviewed, company-scoped rules for unallocated cash movements and the expense of a purchase invoice."""
 from datetime import date
 from typing import Annotated, Literal
 from pydantic import Field, StrictInt, model_validator
@@ -19,7 +19,7 @@ FIXED = {'card_bill': 'card_payable', 'wage': 'payroll_expense', 'vat': 'vat_pay
 
 class BankRule(UploadInput):
     name: Text
-    direction: Literal['payment', 'receipt']
+    direction: Literal['payment', 'receipt', 'purchase']
     nature: Text
     party: Text | None
     memo_contains: Text | None = None
@@ -32,14 +32,16 @@ class BankRule(UploadInput):
     @model_validator(mode='after')
     def conditions(self):
         one_day = ONE_DAY_ACCOUNTS.get(self.nature)
-        if not one_day and self.nature not in (PAYMENTS if self.direction == 'payment' else RECEIPTS):
+        invoice = self.nature == 'purchase_invoice'
+        if invoice != (self.direction == 'purchase') or not (
+                one_day or invoice or self.nature in (PAYMENTS if self.direction == 'payment' else RECEIPTS)):
             raise ValueError('입출금 방향과 거래 종류를 확인하세요.')
         if not normalized_id(self.party or '') and (self.party is not None or self.nature not in {*FIXED, 'bank_fee'}):
             raise ValueError('상대방을 확인하세요.')
         if one_day and self.effective_from != self.effective_to:
             raise ValueError('이 거래는 하루씩 검토하세요.')
         allowed = one_day or ({FIXED[self.nature]} if self.nature in FIXED else EXPENSE_ACCOUNTS - {
-            'payroll_expense', 'social_insurance_expense', 'depreciation_expense', 'asset_disposal_loss', 'cost_of_sales'})
+            'payroll_expense', 'social_insurance_expense', 'depreciation_expense', 'asset_disposal_loss'} - (set() if invoice else {'cost_of_sales'}))
         if self.account not in allowed or self.effective_from > self.effective_to:
             raise ValueError('규칙의 계정과 적용기간을 확인하세요.')
         if len(set(self.authority_ids)) != len(self.authority_ids):
@@ -49,7 +51,8 @@ class BankRule(UploadInput):
 
 def matches(spec, tx):
     party, direction, memo = group_key(tx)
-    return (direction == spec['direction'] and tx['bank_nature']['value'] == spec['nature']
+    nature = tx['bank_nature']['value'] if tx['kind'] == 'bank' else 'purchase_invoice'
+    return (direction == spec['direction'] and nature == spec['nature']
             and (spec['party'] is None or normalized_id(spec['party']) == party)
             and ' '.join((spec['memo_contains'] or '').casefold().split()) in memo
             and tx['gross'] <= spec['amount_limit']
@@ -69,9 +72,19 @@ class BankRules(ReviewedRules):
             raise DomainError('POLICY_SOURCE_SCOPE', '규칙과 일치하는 원본 및 확인 자료가 필요합니다.')
         return {'lines': result['lines'], 'input_hash': digest([tx, result, policy['spec']])}
 
-    def select(self, c, company, tx, candidate):
+    def _found(self, c, company, tx, candidate):
         rules = [candidate] if candidate else [p for p in self.db.list(c, company, self.kind) if p['state'] == 'ACTIVE']
-        found = [p for p in rules if matches(p['spec'], tx)]
+        return [p for p in rules if matches(p['spec'], tx)]
+
+    def purchase(self, c, company, tx, candidate):
+        """Without a rule a purchase stays general expense, which is what it was before rules existed."""
+        if not self._found(c, company, tx, candidate):
+            return 'expense', {}
+        rule, fingerprint = self.select(c, company, tx, candidate)
+        return rule['spec']['account'], {'policy_id': rule['id'], 'bank_basis': fingerprint}
+
+    def select(self, c, company, tx, candidate):
+        found = self._found(c, company, tx, candidate)
         if len(found) != 1:
             raise DomainError('BANK_RULE_COUNT', '여러 규칙이 겹칩니다.' if found else '일치하는 승인 규칙이 없습니다.')
         rule = found[0]

@@ -303,3 +303,29 @@ def test_unusual_money_needs_a_reviewed_rule_for_that_party_and_day(w, nature, a
     assert w.post(tx)['state'] == 'POSTED'
     with w.db.connect() as c:
         assert not [x for x in w.db.list(c, w.company, 'case') if x['state'] not in ('CLOSED', 'SUPERSEDED')]
+
+
+def test_reviewed_rule_names_the_expense_of_a_purchase_invoice(w):
+    lines = lambda tx: {(x['account'], x['side']): x['amount'] for x in w.analyze(tx)['journal']['lines']}
+    tx = w.tx(direction='purchase', deductible=True)
+    assert lines(tx) == {('expense', 'debit'): 1000, ('vat_input', 'debit'): 100, ('payable', 'credit'): 1100}
+    engine = BankRules(w.svc)
+    authority = w.svc.add_authority(w.owner, w.company, AuthorityInput.model_validate(dict(
+        title='Synthetic purchase review', url='https://www.law.go.kr', effective_from='2020-01-01',
+        effective_to='2099-12-31', excerpt='Synthetic example only, not professional signoff.', kind='sample')))
+    w.svc.review_authority(w.reviewer, w.company, authority['id'], 1, 'synthetic authority')
+    spec = dict(name='synthetic', nature='purchase_invoice', direction='purchase', party=tx['counterparty'], account='communication_expense',
+                amount_limit=1100, effective_from='2026-01-01', effective_to='2026-12-31', authority_ids=[authority['id']])
+    for change in (dict(party=None), dict(direction='payment'), dict(account='payable')):
+        with pytest.raises(ValueError):
+            BankRule(**{**spec, **change})
+    rule = engine.create(w.owner, w.company, spec)
+    expected = [entry('communication_expense', 'debit', 1000), entry('vat_input', 'debit', 100), entry('payable', 'credit', 1100)]
+    case = PolicyTruthCase.model_validate(dict(event_id=tx['id'], expected_lines=expected))
+    engine.review(w.reviewer, w.company, rule['id'], PolicyReview(expected_revision=1, cases=[case], reason='synthetic truth'))
+    active = engine.activate(w.owner, w.company, rule['id'], PolicyAction(expected_revision=2, reason='trial'))
+    assert lines(tx)['communication_expense', 'debit'] == 1000
+    engine.revoke(w.reviewer, w.company, rule['id'], PolicyAction(expected_revision=active['revision'], reason='recheck'))
+    assert lines(tx)['expense', 'debit'] == 1000
+    other = w.tx(direction='purchase', deductible=True, counterparty='다른 상점')
+    assert ('expense', 'debit') in lines(other)

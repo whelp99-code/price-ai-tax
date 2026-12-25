@@ -387,7 +387,8 @@ class Service:
             assessment = self._assessment(c, company, tx)
             if assessment["questions"] or assessment["blockers"]:
                 raise DomainError("SOURCE_FACTS_UNRESOLVED", "원거래의 필수 사실/검토가 해결되지 않았습니다.")
-            if any(j.get(k) != v for k, v in assessment.get("bank_basis", {}).items()):
+            basis = assessment.get("bank_basis", {})
+            if j.get("policy_id") != basis.get("policy_id") or any(j.get(k) != v for k, v in basis.items()):
                 raise DomainError("BANK_BASIS_CHANGED", "적용 규칙이나 자료가 바뀌었습니다. 다시 분석해 주세요.")
             normalize = lambda lines: sorted((x["account"], x["side"], x["amount"]) for x in lines)
             if normalize(j["lines"]) != normalize(assessment["lines"]):
@@ -508,6 +509,12 @@ class Service:
             if tx["tax_category"] == "unknown": questions.append("과세·면세·영세 구분을 확인해 주세요.")
             if tx["direction"] == "purchase" and tx["tax_category"] == "standard" and tx["deductible"] is None:
                 questions.append("이 매입세액의 공제 가능 여부와 근거를 확인해 주세요.")
+            if tx["direction"] == "purchase" and tx["use_type"] == "expense":
+                from .bank_rules import BankRules
+                try:
+                    purchase_account, basis = BankRules(self).purchase(c, company, tx, candidate)
+                except DomainError as error:
+                    blockers.append(error.message)
         else:
             if not allocated and tx.get("bank_nature"):
                 from .bank_entries import template
@@ -523,7 +530,7 @@ class Service:
             questions.append("이 거래의 업무 목적을 확인해 주세요.")
         if blockers or questions:
             return {"state": "BLOCKED_SCOPE" if blockers else "NEEDS_FACTS", "questions": questions, "blockers": blockers, "risk": "high" if blockers else "unknown", "lines": []}
-        if basis:
+        if basis and tx["kind"] == "bank":
             return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required",
                     "lines": lines, "bank_basis": basis}
         def line(account, side, amount):
@@ -532,15 +539,15 @@ class Service:
             line("receivable", "debit", tx["gross"]); line("revenue", "credit", tx["net"]); line("vat_output", "credit", tx["tax"])
         elif tx["direction"] == "purchase":
             deductible = tx["deductible"] is True and tx["tax_category"] == "standard"
-            line("inventory" if tx["use_type"] == "resale" else "expense", "debit", tx["net"] if deductible else tx["gross"])
+            line("inventory" if tx["use_type"] == "resale" else purchase_account, "debit", tx["net"] if deductible else tx["gross"])
             if deductible: line("vat_input", "debit", tx["tax"])
             line("payable", "credit", tx["gross"])
         elif tx["direction"] == "receipt":
             line("cash", "debit", tx["gross"]); line("receivable", "credit", tx["gross"])
         else:
             fee = tx.get("bank_fee", 0)
-            line("payable", "debit", tx["gross"] - fee); line("expense", "debit", fee); line("cash", "credit", tx["gross"])
-        return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required", "lines": lines}
+            line("payable", "debit", tx["gross"] - fee); line("commission_expense", "debit", fee); line("cash", "credit", tx["gross"])
+        return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required", "lines": lines, **({"bank_basis": basis} if basis else {})}
 
     def analyze(self, actor, company, ident, expected_revision=None):
         with self.db.transaction() as c:
@@ -551,8 +558,8 @@ class Service:
             result = self._assessment(c, company, tx)
             for case in self.db.list(c, company, "case"):
                 if case.get("transaction_id") == ident and case.get("transaction_revision") == tx["revision"] and case["state"] != "SUPERSEDED":
-                    if tx.get("bank_nature") and case["state"] != "CLOSED" and any(
-                            case.get(k) != v for k, v in result.items() if k != "lines"):
+                    if case["state"] != "CLOSED" and (case.get("bank_basis") != result.get("bank_basis") or tx.get("bank_nature") and any(
+                            case.get(k) != v for k, v in result.items() if k != "lines")):
                         self._supersede(c, company, ident)
                         break
                     return {"case": case, "journal": self.db.get(c, company, "journal", case["journal_id"]) if case.get("journal_id") else None, "reused": True}
