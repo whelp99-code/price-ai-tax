@@ -25,8 +25,8 @@ def labels(direction):
 
 def groups(service, c, company):
     db = service.db
-    handled = {a['bank_id'] for a in db.list(c, company, 'allocation')}
-    handled.update(j.get('transaction_id') for j in db.list(c, company, 'journal') if j['state'] == 'POSTED')
+    handled = {a['bank_id'] for a in service.allocations(c, company)}
+    handled |= service.booked(c, company)
     buckets = {}
     for tx in db.list(c, company, 'transaction'):
         if tx['kind'] == 'bank' and tx['currency'] == 'KRW':

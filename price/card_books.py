@@ -139,7 +139,7 @@ class CardBooks:
             tx=self.db.get(c,company,'transaction',original['transaction_id'])
             if tx['revision']!=original.get('transaction_revision') or tx['direction']!='purchase':raise DomainError('CARD_INVOICE_CHANGED','매입 거래의 원본 버전이 달라졌습니다.')
             payable=sum(l['amount']*(1 if l['side']=='credit' else -1) for l in original['lines'] if l['account']=='payable')
-            used=self.service.invoice_settled(c,company,tx['id'],self.db.list(c,company,'allocation'))
+            used=self.service.invoice_settled(c,company,tx['id'],self.service.allocations(c,company))
             if payable!=tx['gross'] or amount+used>payable:raise DomainError('CARD_INVOICE_OVERSETTLED','기존 은행/카드 결제를 더하면 원매입 금액을 초과합니다.')
             events.append(invoice);invoice_id=tx['id'];signed=amount
             refs=[{'invoice_id':invoice['id'],'hash':invoice['context_hash'],'journal':original['id'],'journal_hash':digest(original),'used':used}]

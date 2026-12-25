@@ -38,7 +38,7 @@ class PaymentBooks:
         self.service._locked(c,company,bank['values']['date'][:10])
         links=[a for a in self.db.list(c,company,'event_settlement') if a['payment_id']==event_id and self.links._valid(c,company,a)]
         if sum(a['amount'] for a in links)!=total:raise DomainError('PAYMENT_NOT_FULLY_MATCHED','통장금액 전부가 검토된 청구·결제 관계로 설명되어야 합니다.')
-        journals=self.db.list(c,company,'journal');existing=self.db.list(c,company,'allocation')
+        journals=self.db.list(c,company,'journal');existing=self.service.allocations(c,company)
         parts=[]
         for link in sorted(links,key=lambda a:a['id']):
             invoice=self.events._fresh_event(c,company,link['invoice_id'])

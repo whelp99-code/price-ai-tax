@@ -52,8 +52,7 @@ def editable_bank(service, c, actor, company, ident):
     if tx['kind'] != 'bank':
         raise DomainError('BANK_REQUIRED', '통장 거래를 선택해 주세요.')
     service._locked(c, company, tx['event_date'])
-    if any(j.get('transaction_id') == ident and j['state'] == 'POSTED'
-           for j in service.db.list(c, company, 'journal')):
+    if ident in service.booked(c, company):
         raise DomainError('POSTED_BANK_IMMUTABLE', '이미 장부에 반영된 거래입니다.')
     return tx, role
 
@@ -156,7 +155,7 @@ def twins(bank, invoice):
 
 
 def open_invoice(service, c, company, bank):
-    allocations = service.db.list(c, company, 'allocation')
+    allocations = service.allocations(c, company)
     journals = service.db.list(c, company, 'journal')
     undone = reversed_entries(journals)
     withdrawn = {j.get('transaction_id') for j in journals if j['id'] in undone}

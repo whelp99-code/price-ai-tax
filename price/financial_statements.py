@@ -78,8 +78,9 @@ class FinancialStatements:
             blockers.extend(due_schedule_blockers(self.db,c,company,range_info))
             blockers.extend(inventory_blockers(self.db,c,company,range_info))
             recorded_tx={j.get('transaction_id') for j in all_journals if j.get('transaction_id')}
+            booked=self.service.booked(c,company)
             for tx in self.db.list(c,company,'transaction'):
-                if start.isoformat()<=tx['event_date']<=end.isoformat() and tx['id'] not in recorded_tx:
+                if start.isoformat()<=tx['event_date']<=end.isoformat() and (tx['id'] not in recorded_tx or tx['kind']=='bank' and tx['id'] not in booked):
                     blockers.append({'code':'UNPOSTED_TRANSACTION','id':tx['id'],'message':'장부에 아직 반영되지 않은 거래가 있습니다.'})
             for plan in self.db.list(c,company,'compensation'):
                 if plan['state']!='POSTED' and plan['calculation']['paid_on']<=end.isoformat():
