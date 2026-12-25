@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from price.card_books import CardBooks,CardBookInput,CardBookReview
 from price.autopolicies import PolicyEngine,PolicyInput,PolicyReview,PolicyTruthCase,PolicyAction
-from price.models import AuthorityInput
+from price.models import AllocationInput,AuthorityInput
 from price.owner import OwnerView,CompanyFactsInput
 from price.ingestion import Ingestion
 from price.casework import Casework
@@ -153,6 +153,19 @@ def test_two_workers_cannot_multiply_card_charge(w):
     engine.approve(w.reviewer,w.company,p['id'],CardBookReview(expected_revision=p['revision'],reason='독립 대조'))
     with ThreadPoolExecutor(max_workers=2) as pool:r=list(pool.map(lambda _:engine.post(w.owner,w.company,p['id']),range(2)))
     assert r[0]['id']==r[1]['id'] and account_net(w,'card_payable')==-1100
+
+
+def test_manual_bank_allocation_respects_card_charge_and_cancellation(w):
+    engine,plan,_,original=charge(w)
+    payment=w.tx(kind='bank',direction='payment',net=1100,tax=0)
+    def allocate(amount):
+        return w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=payment['id'],invoice_id=original['transaction_id'],amount=amount,reason='매입 대금'))
+    with pytest.raises(DomainError) as error:allocate(1)
+    assert error.value.code=='OVER_ALLOCATION'
+    cancellation(w,engine,plan,200)
+    assert allocate(200)['amount']==200
+    with pytest.raises(DomainError) as error:allocate(1)
+    assert error.value.code=='OVER_ALLOCATION'
 
 
 def test_invoice_already_settled_by_card_cannot_be_paid_again_by_bank(w):

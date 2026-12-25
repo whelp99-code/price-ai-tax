@@ -87,6 +87,22 @@ def test_partial_and_full_reconciliation(w):
     w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=sale['id'],amount=600,reason='잔여 수금'))
     assert w.analyze(bank)['journal']['state']=='VALIDATED'
 
+@pytest.mark.parametrize('direction,settlement',[('sale','receipt'),('purchase','payment')])
+def test_combined_settlement_waits_for_every_invoice(w,direction,settlement):
+    first,second=[w.tx(direction=direction,deductible=True) for _ in range(2)]
+    w.post(first)
+    bank=w.tx(kind='bank',direction=settlement,net=1100,tax=0)
+    for invoice,amount in [(first,500),(second,600)]:
+        w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=invoice['id'],amount=amount,reason='합산 정산'))
+    draft=w.analyze(bank)['journal']
+    approved=w.svc.transition_journal(w.reviewer,w.company,draft['id'],'approve',draft['revision'])
+    with pytest.raises(DomainError) as error:
+        w.svc.transition_journal(w.owner,w.company,approved['id'],'post',approved['revision'])
+    assert error.value.code=='PAYMENT_INVOICE_NOT_POSTED'
+    w.post(second)
+    assert w.svc.transition_journal(w.owner,w.company,approved['id'],'post',approved['revision'])['state']=='POSTED'
+
+
 def test_bank_fee_splits_payment_and_caps_allocation(w):
     purchase=w.tx(direction='purchase',deductible=True,net=10000,tax=1000,gross=11000)
     bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500,tax_category='unknown')
@@ -124,6 +140,7 @@ def test_bank_fee_only_on_unposted_payments(w):
     with w.db.connect() as c: revision=w.db.get(c,w.company,'transaction',bank['id'])['revision']
     with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=revision,amount=500,reason='이미 전액 배분'))
     assert error.value.code=='OVER_ALLOCATION'
+    w.post(purchase)
     w.post(bank)
     with pytest.raises(DomainError) as error: w.svc.record_bank_fee(w.owner,w.company,bank['id'],BankFeeInput(expected_revision=revision,amount=0,reason='확정 후 변경'))
     assert error.value.code=='POSTED_BANK_IMMUTABLE'
