@@ -2,7 +2,8 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>price · 나의 AI 세무사</title>
+<title>price · 회사 자료함</title>
+<link rel="icon" href="/static/owner.svg" type="image/svg+xml">
 <script src="/static/step_up.js" defer></script>
 <link rel="stylesheet" href="/static/owner.css"><script src="/static/owner.js" defer></script>
 <script src="/static/discrepancies.js" defer></script>
@@ -11,7 +12,7 @@
 <link rel="stylesheet" href="/static/book_results.css">
 </head>
 <body>
-<header class="top"><a class="brand" href="/">price<span>나의 AI 세무사</span></a><div id="account-controls" hidden><label class="sr-only" for="owner-company">회사</label><select id="owner-company"></select><button id="owner-logout" class="quiet">로그아웃</button></div></header>
+<header class="top"><a class="brand" href="/">price<span>회사 자료함</span></a><div id="account-controls" hidden><label class="sr-only" for="owner-company">회사</label><select id="owner-company"></select><button id="owner-logout" class="quiet">로그아웃</button></div></header>
 <main>
 <section id="owner-login" class="login-card"><span class="eyebrow">회사 자료, 한곳에 맡기세요</span><h1>회계 공부 대신<br>자료만 올리세요.</h1><p>통장내역, 카드내역, 세금계산서를 모아 읽고<br>필요한 업무 사실만 확인하는 자료함입니다.</p><form id="owner-login-form"><label>아이디<input name="username" autocomplete="username" required maxlength="80"></label><label>비밀번호<input type="password" name="password" autocomplete="current-password" required maxlength="256"></label><button type="submit" class="primary">자료함 열기</button></form><p id="login-error" role="alert" class="error"></p><p class="small">개발 검증판입니다. 자료 읽기와 최종 회계·세무 처리는 구분됩니다.</p></section>
 <section id="owner-workspace" hidden>
@@ -23,7 +24,14 @@
 <div id="transfer-panel" class="panel" hidden><div class="row"><strong id="transfer-label"></strong><div><button id="pause-transfer" class="quiet">일시중지</button><button id="cancel-transfer" class="quiet">전송 취소</button></div></div><progress id="transfer-progress" max="100" value="0" aria-label="파일 전송 진행률"></progress><p id="transfer-message" class="small" aria-live="polite"></p></div>
 <div class="section-title"><h2>올린 자료</h2><button id="refresh-documents" class="quiet">상태 새로고침</button></div><div id="document-list" class="document-list" aria-live="polite"></div>
 </section>
-<section id="view-questions" class="owner-view" hidden><div class="panel"><h2>대표님만 아는 사실을 확인합니다.</h2><p>회사 정보와 자료의 실제 용도만 확인합니다. 계정과목이나 세금 공제 여부는 묻지 않습니다.</p><div id="owner-questions"></div></div></section>
+<section id="view-questions" class="owner-view" hidden>
+<div id="bank-feedback" role="status"></div>
+<section id="bank-questions" hidden>
+<h2>통장에서 오간 돈은 어떤 돈인가요?</h2>
+<p>금액이 큰 묶음부터 보여드려요. 다른 거래는 펼쳐서 체크를 풀어 주세요.</p>
+<div id="bank-list" class="document-list"></div>
+</section>
+<div class="panel"><h2>회사와 자료 확인</h2><div id="owner-questions"></div></div></section>
 <section id="view-discrepancies" class="owner-view" hidden></section>
 <section id="view-results" class="owner-view" hidden><div id="result-stats" class="stats"></div><div class="panel"><h2>자료 확인과 업무 완료는 다릅니다.</h2><p id="result-notice"></p><div id="pending-summary"></div></div></section>
 <p id="owner-error" role="alert" class="error"></p>

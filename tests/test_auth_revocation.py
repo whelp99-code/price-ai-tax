@@ -31,6 +31,91 @@ def test_every_write_requires_step_up_or_documented_exception(w: World) -> None:
                 assert response.status_code == 403 and response.json()["code"] == "STEP_UP_REQUIRED", path
 
 
+def test_bank_answer_is_plain_but_not_rule_review(w: World) -> None:
+    tx = w.tx(kind="bank", direction="payment", net=1100, tax=0)
+    token, actor = w.svc.auth.login(w.owner.username, PASSWORD)
+    with TestClient(create_app(w.db.path)) as client:
+        client.cookies.set("price_session", token)
+        headers = {"x-csrf-token": actor.csrf}
+        prefix = f"/api/companies/{w.company}"
+        response = client.post(f"{prefix}/transactions/{tx['id']}/bank-nature", headers=headers,
+                               json={"expected_revision": 1, "value": "unknown"})
+        assert response.json() == {"id": tx["id"], "revision": 2, "answer": "모르겠어요"}
+        review = client.post(f"{prefix}/bank-rules/sample/review", headers=headers, json={})
+        assert review.json()["code"] == "STEP_UP_REQUIRED"
+
+
+@pytest.fixture
+def bank_client(w: World):
+    token, actor = w.svc.auth.login(w.owner.username, PASSWORD)
+    with TestClient(create_app(w.db.path), base_url=f"http://testserver/api/companies/{w.company}/owner/") as client:
+        client.cookies.set("price_session", token)
+        client.headers["x-csrf-token"] = actor.csrf
+        yield client
+
+
+def _selected(rows):
+    return [{"id": row["id"], "expected_revision": row["expected_revision"]} for row in rows]
+
+
+def test_stale_last_bank_row_rolls_back_facts_cases_and_audit(w: World, bank_client):
+    for amount in (1200, 900):
+        w.tx(kind="bank", direction="payment", net=amount, gross=amount, tax=0)
+    rows = _selected(bank_client.get("bank-questions").json()["groups"][0]["rows"])
+    rows[-1]["expected_revision"] += 1
+    result = bank_client.post("bank-questions", json={"rows": rows, "answer": "모르겠어요"})
+    assert result.json()["code"] == "STALE_VERSION"
+    with w.db.connect() as c:
+        assert [tx["revision"] for tx in w.db.list(c, w.company, "transaction")] == [1, 1]
+        assert not w.db.list(c, w.company, "case")
+        assert not c.execute("SELECT 1 FROM audit WHERE action='transaction.nature_answered'").fetchone()
+
+
+def test_bank_hint_requires_three_and_one_difference_splits_group(w: World, bank_client):
+    for _ in range(6):
+        w.tx(kind="bank", direction="payment", net=1100, tax=0)
+    for index, answer in enumerate(["직원 월급"] * 3 + ["모르겠어요"]):
+        group, = bank_client.get("bank-questions").json()["groups"]
+        assert group["suggestion"] == ("직원 월급" if index == 3 else None)
+        assert bool(group["reason"]) == (index == 3)
+        result = bank_client.post("bank-questions", json={"rows": _selected(group["rows"][:1]), "answer": answer})
+        assert result.json() == {"saved": 1, "needs_review": index == 3}
+    groups = bank_client.get("bank-questions").json()["groups"]
+    assert [(g["count"], g["suggestion"]) for g in groups] == [(1, None), (1, None)]
+    combined = _selected([g["rows"][0] for g in groups])
+    assert bank_client.post("bank-questions", json={"rows": combined, "answer": "직원 월급"}).status_code == 409
+    with w.db.connect() as c:
+        assert w.db.list(c, w.company, "case")[0]["state"] == "BLOCKED_SCOPE"
+
+
+def test_bank_questions_order_and_plain_vocabulary(w: World, bank_client):
+    for direction in ("receipt", "payment", "payment"):
+        w.tx(kind="bank", direction=direction, net=1100, tax=0)
+    result = bank_client.get("bank-questions")
+    assert [(g["direction"], g["total"]) for g in result.json()["groups"]] == [("payment", 2200), ("receipt", 1100)]
+    assert not re.search("세금|부가세|공제|차변|대변|계정|보험료|tax|vat|debit|credit|account", result.text)
+
+
+def test_reviewer_answers_are_not_owner_suggestions(w: World, bank_client):
+    from price.bank_entries import NatureAnswer
+
+    for _ in range(3):
+        tx = w.tx(kind="bank", direction="payment", net=1100, tax=0)
+        w.svc.record_bank_nature(w.reviewer, w.company, tx["id"], NatureAnswer(value="wage", expected_revision=1))
+    w.tx(kind="bank", direction="payment", net=1100, tax=0)
+    group, = bank_client.get("bank-questions").json()["groups"]
+    assert group["suggestion"] is None and not group["reason"]
+
+
+def test_bank_questions_owner_only(w: World, bank_client):
+    token, actor = w.svc.auth.login(w.reviewer.username, PASSWORD)
+    bank_client.cookies.set("price_session", token)
+    bank_client.headers["x-csrf-token"] = actor.csrf
+    assert bank_client.get("bank-questions").status_code == 403
+    body = {"rows": [{"id": "sample", "expected_revision": 1}], "answer": "모르겠어요"}
+    assert bank_client.post("bank-questions", json=body).status_code == 403
+
+
 def test_passwordless_login_never_verifies_even_with_password(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRICE_LOGIN_DISABLED", "1")
     with w.db.transaction() as c:

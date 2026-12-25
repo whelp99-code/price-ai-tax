@@ -159,6 +159,7 @@ class CardBooks:
         else:
             if source['kind']!='bank' or not card or any(x in card for x in ('*','X')):raise DomainError('CARD_BILL_BANK','카드번호가 명시된 회사 통장 원본이 필요합니다.')
             claims={x for p in plans if p['state']=='POSTED' and p['input']['operation']=='billing' for x in p['input']['statement_plan_ids']}
+            claims.update(x for j in self.db.list(c,company,'journal') if j['state']=='POSTED' for x in j.get('bank_card_plans',[]))
             signed=0
             for ident in sorted(data.statement_plan_ids):
                 if ident in claims:raise DomainError('CARD_BILL_ALREADY_USED','이미 납부/환급에 연결한 카드 내역입니다.')

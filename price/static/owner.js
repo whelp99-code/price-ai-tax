@@ -33,6 +33,7 @@ async function acceptSession(result) {
   await refresh();
 }
 function chooseView(view) {
+  $('.intro').hidden = view === 'questions';
   for (const node of document.querySelectorAll('.owner-view')) node.hidden = node.id !== 'view-' + view;
   for (const node of document.querySelectorAll('[data-view]')) node.setAttribute('aria-selected', String(node.dataset.view === view));
 }
@@ -71,10 +72,9 @@ function renderDocuments(home, batches) {
 }
 function renderHome(home, batches) {
   state.home = home;
-  $('#mode-banner').textContent = (home.company.demo ? '합성 데모 자료함 · 실제 회사 자료와 구분합니다. ' : '실제 회사 공간 · 개발 검증 상태입니다. ') + '현재는 자료 읽기 단계이며 실제 신고·납부는 실행되지 않습니다.';
+  $('#mode-banner').textContent = (home.company.demo ? '합성 데모 자료함 · 실제 회사 자료와 구분합니다. ' : '실제 회사 공간 · 개발 검증 상태입니다. ') + '자료를 읽고 확인하는 단계입니다. 외부 제출이나 송금은 하지 않습니다.';
   $('#owner-title').textContent = home.company.name + '의 자료를 맡겨주세요.';
   $('#owner-stage').textContent = '자료는 한곳에, 필요한 확인은 쉬운 말로. 처리되지 않은 항목도 그대로 보여드립니다.';
-  $('#question-count').textContent = home.owner_actions.length ? '(' + home.owner_actions.length + ')' : '';
   renderDocuments(home, batches);
   const questions = $('#owner-questions'); questions.replaceChildren();
   const pendingInstruments = home.pending_instrument_candidates || [];

@@ -250,6 +250,8 @@ class Service:
             TransactionInput.model_validate({k: values[k] for k in TransactionInput.model_fields})
             self._evidence_check(c, company, values["evidence_ids"])
             attached = set(values["evidence_ids"])
+            if not set(rec.get("bank_export_ids", [])) <= attached:
+                raise DomainError("CONFIRMED_EVIDENCE_PROTECTED", "통장 원본은 뺄 수 없습니다.", 409)
             links = values.get("evidence_links") or []
             protected = [x["evidence_id"] for x in links if x["status"] == "confirmed" and x["evidence_id"] not in attached]
             if protected:
@@ -371,11 +373,19 @@ class Service:
                 raise DomainError("SOURCE_CHANGED", "원거래가 변경되어 재검토가 필요합니다.")
             if tx["currency"] != "KRW" or tx["related_party"] or tx["use_type"] in ("asset", "other"):
                 raise DomainError("UNSUPPORTED_SOURCE", "이 거래는 전문 검토/지원 모듈이 필요합니다.")
-            if sum(l["amount"] for l in j["lines"] if l["side"] == "debit") != tx["gross"]:
+            if tx["kind"] == "bank":
+                incoming = tx["direction"] == "receipt"
+                amount = sum(l["amount"] if (l["side"] == "debit") == incoming else -l["amount"]
+                             for l in j["lines"] if l["account"] == "cash")
+            else:
+                amount = sum(l["amount"] for l in j["lines"] if l["side"] == "debit")
+            if amount != tx["gross"]:
                 raise DomainError("SOURCE_AMOUNT_MISMATCH", "전표 합계가 원거래 총액과 다릅니다.")
             assessment = self._assessment(c, company, tx)
             if assessment["questions"] or assessment["blockers"]:
                 raise DomainError("SOURCE_FACTS_UNRESOLVED", "원거래의 필수 사실/검토가 해결되지 않았습니다.")
+            if any(j.get(k) != v for k, v in assessment.get("bank_basis", {}).items()):
+                raise DomainError("BANK_BASIS_CHANGED", "적용 규칙이나 자료가 바뀌었습니다. 다시 분석해 주세요.")
             normalize = lambda lines: sorted((x["account"], x["side"], x["amount"]) for x in lines)
             if normalize(j["lines"]) != normalize(assessment["lines"]):
                 raise DomainError("UNSUPPORTED_ACCOUNTING_OVERRIDE", "지원 거래의 검증 분개와 다릅니다. 임의 변경을 확정하지 않습니다.")
@@ -397,7 +407,7 @@ class Service:
             tx = self.db.active_transaction(c, company, journal["transaction_id"])
             contributors.add(tx["author"])
             contributors.update(row[0] for row in c.execute(
-                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded')",
+                "SELECT DISTINCT actor FROM audit WHERE company_id=? AND entity_id=? AND action IN ('transaction.facts_updated','transaction.bank_fee_recorded','transaction.nature_answered','transaction.bank_detail_recorded')",
                 (company, tx["id"])))
         return contributors
 
@@ -476,22 +486,43 @@ class Service:
                 "evidence_ids": j["evidence_ids"], "lines": [{**x, "side": "credit" if x["side"] == "debit" else "debit"} for x in j["lines"]],
                 **({'current_period_activity':False} if j.get('current_period_activity') is False else {})}, reversal_of=ident)
 
-    def _assessment(self, c, company, tx):
+    def _assessment(self, c, company, tx, *, candidate=None):
         questions, blockers, lines = [], [], []
+        basis = {}
+        allocated = 0
         if tx["currency"] != "KRW": blockers.append("외화 환산 모듈 미검증")
         if tx["related_party"]: blockers.append("대표자·관련자 거래 전문 검토 필요")
         if tx["use_type"] in ("asset", "other"): blockers.append("자산/비정형 거래 자동기장 범위 밖")
-        if not tx["business_purpose"]: questions.append("이 거래의 업무 목적을 확인해 주세요.")
-        if not tx["evidence_ids"]: questions.append("원본 증빙을 연결해 주세요.")
+        evidence = tx["evidence_ids"]
+        if tx["kind"] == "invoice" and evidence:
+            exports = {r[0] for r in c.execute(
+                "SELECT json_extract(detail,'$.evidence_id') FROM audit WHERE company_id=? AND action='transaction.bank_export_linked'",
+                (company,))}
+            evidence = set(evidence) - exports
+        if not evidence: questions.append("원본 증빙을 연결해 주세요.")
         if tx["kind"] == "invoice":
             if tx["tax_category"] == "unknown": questions.append("과세·면세·영세 구분을 확인해 주세요.")
             if tx["direction"] == "purchase" and tx["tax_category"] == "standard" and tx["deductible"] is None:
                 questions.append("이 매입세액의 공제 가능 여부와 근거를 확인해 주세요.")
         else:
             allocated = sum(a["amount"] for a in self.db.list(c, company, "allocation") if a["bank_id"] == tx["id"])
-            if allocated + tx.get("bank_fee", 0) != tx["gross"]: questions.append("은행 거래를 청구 거래와 전액 대사해 주세요.")
+            if not allocated and tx.get("bank_nature"):
+                from .bank_entries import template
+                from .bank_rules import BankRules
+                try:
+                    basis = template(BankRules(self), c, company, tx, candidate)
+                    lines = basis.pop("lines")
+                except DomainError as error:
+                    blockers.append(error.message)
+            elif allocated + tx.get("bank_fee", 0) != tx["gross"]:
+                questions.append("은행 거래를 청구 거래와 전액 대사해 주세요.")
+        if not tx["business_purpose"] and (not tx.get("bank_nature") or allocated):
+            questions.append("이 거래의 업무 목적을 확인해 주세요.")
         if blockers or questions:
             return {"state": "BLOCKED_SCOPE" if blockers else "NEEDS_FACTS", "questions": questions, "blockers": blockers, "risk": "high" if blockers else "unknown", "lines": []}
+        if basis:
+            return {"state": "PROPOSED", "questions": [], "blockers": [], "risk": "review_required",
+                    "lines": lines, "bank_basis": basis}
         def line(account, side, amount):
             if amount: lines.append({"account": account, "side": side, "amount": amount})
         if tx["direction"] == "sale":
@@ -514,13 +545,20 @@ class Service:
             tx = self.db.active_transaction(c, company, ident)
             if expected_revision is not None and tx["revision"] != expected_revision:
                 raise DomainError("STALE_JOB", "작업 등록 후 거래가 변경되었습니다.")
+            result = self._assessment(c, company, tx)
             for case in self.db.list(c, company, "case"):
                 if case.get("transaction_id") == ident and case.get("transaction_revision") == tx["revision"] and case["state"] != "SUPERSEDED":
+                    if tx.get("bank_nature") and case["state"] != "CLOSED" and any(
+                            case.get(k) != v for k, v in result.items() if k != "lines"):
+                        self._supersede(c, company, ident)
+                        break
                     return {"case": case, "journal": self.db.get(c, company, "journal", case["journal_id"]) if case.get("journal_id") else None, "reused": True}
-            result = self._assessment(c, company, tx)
             journal = None
             if result["lines"]:
-                journal = self._new_journal(c, actor, company, {"event_date": tx["event_date"], "description": tx["business_purpose"], "lines": result["lines"], "evidence_ids": tx["evidence_ids"]}, transaction=tx)
+                from .bank_entries import choices
+                description = tx["business_purpose"] or choices(tx["direction"])[tx["bank_nature"]["value"]]
+                journal = self._new_journal(c, actor, company, {"event_date": tx["event_date"], "description": description,
+                    "lines": result["lines"], "evidence_ids": tx["evidence_ids"], **result.get("bank_basis", {})}, transaction=tx)
                 self._journal_valid(c, company, journal)
                 journal = self.db.replace(c, company, "journal", journal["id"], {**journal, "state": "VALIDATED"}, journal["revision"])
             case = self.db.create(c, company, "case", {"transaction_id": ident, "transaction_revision": tx["revision"], "event_date": tx["event_date"], "title": tx["counterparty"] + " · " + tx["external_id"], **{k: v for k, v in result.items() if k != "lines"}, "journal_id": journal["id"] if journal else None, "execution_mode": "deterministic_rules_not_llm", "author": actor.id})
@@ -554,6 +592,11 @@ class Service:
             self._supersede(c, company, bank["id"])
             self.db.audit(c, company, actor.id, "reconciliation.allocated", rec["id"], {"amount": data.amount})
             return rec
+
+    def record_bank_nature(self, actor, company, ident, data):
+        from .bank_entries import answer_in
+        with self.db.transaction() as c:
+            return answer_in(self, c, actor, company, ident, data)
 
     def record_bank_fee(self, actor, company, ident, data: BankFeeInput):
         """Set aside the transfer fee the bank withdrew together with a payment, so the rest can be allocated to invoices."""

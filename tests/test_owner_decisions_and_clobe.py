@@ -87,6 +87,33 @@ def correction_cli(ledger, tmp_path):
     return run
 
 
+def test_bank_cli_links_original_pages_to_existing_and_new_rows_once(ledger, tmp_path):
+    import hashlib
+    db, company, actor = ledger
+    rows = [_tx(71, '2026-11-21', 900, out=100), _tx(72, '2026-11-22', 800, out=100)]
+    apply_plan(db, actor, company, [plan_bank(rows[:1], [], AFTER, [])])
+    raw = json.dumps({'content': rows}, indent=2).encode()
+    (tmp_path / 'tx-1.json').write_bytes(raw)
+    (tmp_path / 'inv-sale-1.json').write_text('{"content":[]}')
+    command = [sys.executable, 'scripts/clobe_ledger_import.py', '--db', str(db.path), '--export-dir', str(tmp_path),
+               '--after', str(AFTER), '--apply', '--backup-dir', str(tmp_path / 'backup')]
+    assert json.loads(subprocess.check_output(command))['bank_links'] == 2
+    before = _bodies(ledger)
+    second = json.loads(subprocess.check_output(command))
+    assert (second['created'], second['conflicts'], second['bank_links']) == (0, [], 0)
+    assert _bodies(ledger) == before
+    with db.connect() as c:
+        blob, = c.execute('SELECT id,content,sha256 FROM blobs')
+        assert blob['content'] == raw and blob['sha256'] == hashlib.sha256(raw).hexdigest()
+        assert [t['evidence_ids'] for t in before] == [[blob['id']], [blob['id']]]
+        assert db.verify_audit(c, company)['valid']
+    # Tomorrow's export has different bytes; rows that already carry a bank page must not move.
+    (tmp_path / 'tx-1.json').write_text(json.dumps({'content': [*rows, _tx(73, '2026-11-23', 700, out=100)]}))
+    third = json.loads(subprocess.check_output(command))
+    assert (third['created'], third['bank_links']) == (1, 1)
+    assert [t for t in _bodies(ledger) if t['id'] in {b['id'] for b in before}] == before
+
+
 def test_correction_preview_and_import_leave_unselected_duplicate(ledger, correction_cli):
     before = _bodies(ledger)
     plan = correction_cli()

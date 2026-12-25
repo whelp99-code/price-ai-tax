@@ -7,6 +7,10 @@ from price.models import AuthorityInput
 from price.db import DomainError
 from price.auth import Actor
 from test_casework import setup_sources,invoice,answer
+from price.bank_entries import NatureAnswer, BankDetail, record_detail, suggestion, answer_in
+from price.bank_rules import BankRule, BankRules
+from price.financial_statements import FinancialStatements
+from datetime import date
 
 EXPECTED=[{'account':'expense','side':'debit','amount':1000},{'account':'vat_input','side':'debit','amount':100},{'account':'payable','side':'credit','amount':1100}]
 
@@ -110,3 +114,168 @@ def test_duplicate_truth_case_does_not_inflate_validation(w):
 def test_other_company_cannot_use_posting_authorization(w):
     engine,policy,event,_=activated(w,enabled=True);auth=engine.evaluate(w.owner,w.company,policy['id'],event['id'])
     with pytest.raises(DomainError):engine.execute(w.other_owner,w.company,auth['id'])
+
+
+def bank(w, nature, actor=None, **details):
+    direction = 'receipt' if nature in ('interest_income', 'tax_refund', 'card_refund') else 'payment'
+    tx = w.tx(kind='bank', direction=direction, net=1100, tax=0, business_purpose='')
+    tx = w.svc.record_bank_nature(actor or w.owner, w.company, tx['id'], NatureAnswer(expected_revision=1, value=nature))
+    if details:
+        tx = record_detail(w.svc, w.preparer, w.company, tx['id'],
+                           BankDetail(expected_revision=2, evidence_id=w.evidence, **details))
+    return tx
+
+
+def entry(account, side, amount=1100):
+    return dict(account=account, side=side, amount=amount)
+
+
+def activate_bank(w, tx, account, expected=None):
+    engine = BankRules(w.svc)
+    authority = w.svc.add_authority(w.owner, w.company, AuthorityInput.model_validate(dict(
+        title='Synthetic bank review', url='https://www.law.go.kr', effective_from='2020-01-01',
+        effective_to='2099-12-31', excerpt='Synthetic example only, not professional signoff.', kind='sample')))
+    w.svc.review_authority(w.reviewer, w.company, authority['id'], 1, 'synthetic authority')
+    rule = engine.create(w.owner, w.company, dict(name='synthetic', nature=tx['bank_nature']['value'],
+        direction=tx['direction'], party=tx['counterparty'], account=account, amount_limit=1200,
+        effective_from='2026-01-01', effective_to='2026-12-31', authority_ids=[authority['id']]))
+    dr, cr = (account, 'cash') if tx['direction'] == 'payment' else ('cash', account)
+    case = PolicyTruthCase.model_validate(dict(event_id=tx['id'], expected_lines=expected or [entry(dr, 'debit'), entry(cr, 'credit')]))
+    engine.review(w.reviewer, w.company, rule['id'], PolicyReview(expected_revision=1, cases=[case], reason='synthetic truth'))
+    return engine.activate(w.owner, w.company, rule['id'], PolicyAction(expected_revision=2, reason='trial'))
+
+
+@pytest.mark.parametrize('nature,account', [
+    ('debit_card', 'supplies_expense'), ('insurance', 'insurance_expense'), ('bank_fee', 'commission_expense'),
+    ('utilities_rent', 'building_expense'), ('other_tax', 'taxes_dues_expense'), ('vat', 'vat_payable'),
+    ('tax_refund', 'tax_receivable'), ('interest_income', 'interest_income')])
+def test_bank_rule_only_drafts_after_activation(w, nature, account):
+    tx = bank(w, nature)
+    assert w.analyze(tx)['journal'] is None
+    rule = activate_bank(w, tx, account)
+    j = w.analyze(tx)['journal']
+    assert j['state'] == 'VALIDATED' and j['policy_id'] == rule['id']
+    assert {x['account'] for x in j['lines']} == {account, 'cash'}
+
+
+@pytest.mark.parametrize('nature,reason', [
+    ('unknown', '전문 검토'), ('owner_related', '전문 검토'), ('own_transfer', '회사 계좌'),
+    ('invoice_settlement', '거래처'), ('wage', '급여대장'), ('card_bill', '카드 사용 내역'),
+    ('card_refund', '취소한 카드'), ('social_insurance', '부담액'), ('withholding_tax', '지방소득세')])
+def test_bank_missing_basis_stays_open(w, nature, reason):
+    result = w.analyze(bank(w, nature))
+    assert result['journal'] is None and reason in result['case']['blockers'][0]
+
+
+def test_bank_wage_validates_cash_not_gross_and_rechecks_payroll(w):
+    tx = bank(w, 'wage')
+    with w.db.transaction() as c:
+        p = w.db.create(c, w.company, 'payroll_record', dict(paid_on=tx['event_date'], person_key=tx['counterparty'],
+            gross=1400, income_tax=100, local_income_tax=10, employee_insurance=190, net=1100,
+            document_id='synthetic-register', validation='NORMALIZED'))
+    expected = [entry('payroll_expense', 'debit', 1400), entry('withholding_payable', 'credit', 100),
+                entry('local_withholding_payable', 'credit', 10), entry('other_payable', 'credit', 190), entry('cash', 'credit')]
+    activate_bank(w, tx, 'payroll_expense', expected)
+    j = w.analyze(tx)['journal']
+    assert j['lines'] == expected
+    with w.db.transaction() as c:
+        w.db.replace(c, w.company, 'payroll_record', p['id'], {**p, 'gross': 1401}, 1)
+    with pytest.raises(DomainError, match='필수 사실'):
+        w.svc.transition_journal(w.reviewer, w.company, j['id'], 'approve', j['revision'])
+
+
+@pytest.mark.parametrize('nature,account,detail,expected', [
+    ('withholding_tax', 'withholding_payable', dict(income_tax=1000, local_income_tax=100),
+     [entry('withholding_payable', 'debit', 1000), entry('local_withholding_payable', 'debit', 100), entry('cash', 'credit')]),
+    ('social_insurance', 'social_insurance_expense', dict(employee=400, company_share=700),
+     [entry('other_payable', 'debit', 400), entry('social_insurance_expense', 'debit', 700), entry('cash', 'credit')]),
+    ('interest_income', 'interest_income', dict(withheld=200),
+     [entry('cash', 'debit'), entry('tax_receivable', 'debit', 200), entry('interest_income', 'credit', 1300)])])
+def test_bank_split_requires_documented_amounts(w, nature, account, detail, expected):
+    tx = bank(w, nature, **detail)
+    activate_bank(w, tx, account, expected)
+    assert w.analyze(tx)['journal']['lines'] == expected
+
+
+def test_bank_card_bill_relies_on_posted_charge(w):
+    from tests.test_card_books import charge
+    _, plan, _, _ = charge(w)
+    tx = bank(w, 'card_bill', statement_plan_ids=[plan['id']])
+    activate_bank(w, tx, 'card_payable')
+    assert w.analyze(tx)['journal']['lines'] == [entry('card_payable', 'debit'), entry('cash', 'credit')]
+
+
+def test_bank_refund_reverses_original_expense_in_statements(w):
+    tx = bank(w, 'debit_card')
+    activate_bank(w, tx, 'entertainment_expense')
+    w.post(tx)
+    report = FinancialStatements(w.svc).build(w.owner, w.company, date(2026, 1, 1), date(2026, 12, 31))
+    statement = report['income_statement']
+    assert isinstance(statement, dict) and statement['expenses'] == 1100
+    refund = bank(w, 'card_refund', original_id=tx['id'])
+    activate_bank(w, refund, 'entertainment_expense')
+    assert w.post(refund)['lines'] == [entry('cash', 'debit'), entry('entertainment_expense', 'credit')]
+
+
+def test_bank_ambiguous_and_revoked_rules_invalidate_cached_case(w):
+    tx = bank(w, 'bank_fee')
+    rules = [activate_bank(w, tx, 'commission_expense') for _ in range(2)]
+    assert '겹칩니다' in w.analyze(tx)['case']['blockers'][0]
+    engine = BankRules(w.svc)
+    action = PolicyAction(expected_revision=3, reason='trial ended')
+    engine.revoke(w.owner, w.company, rules[0]['id'], action)
+    j = w.analyze(tx)['journal']
+    engine.revoke(w.owner, w.company, rules[1]['id'], action)
+    with pytest.raises(DomainError, match='필수 사실'):
+        w.svc.transition_journal(w.reviewer, w.company, j['id'], 'approve', j['revision'])
+    assert w.analyze(tx)['journal'] is None
+
+
+def test_bank_answerer_cannot_approve(w):
+    tx = bank(w, 'bank_fee', w.reviewer)
+    activate_bank(w, tx, 'commission_expense')
+    j = w.analyze(tx)['journal']
+    with pytest.raises(DomainError) as exc:
+        w.svc.transition_journal(w.reviewer, w.company, j['id'], 'approve', j['revision'])
+    assert exc.value.code == 'SELF_APPROVAL'
+
+
+def test_bank_posting_requires_explicit_executor(w):
+    tx = bank(w, 'insurance')
+    activate_bank(w, tx, 'insurance_expense')
+    j = w.analyze(tx)['journal']
+    action = PolicyAction(expected_revision=j['revision'], reason='isolated synthetic run')
+    with pytest.raises(DomainError) as exc:
+        BankRules(w.svc).execute(w.owner, w.company, j['id'], action)
+    assert exc.value.code == 'POLICY_EXECUTION_NOT_RELEASED'
+    assert BankRules(w.svc, posting_enabled=True).execute(w.owner, w.company, j['id'], action)['state'] == 'POSTED'
+
+
+def test_bank_suggestion_requires_three_unanimous_answers(w):
+    history = [bank(w, 'insurance') for _ in range(3)]
+    tx = w.tx(kind='bank', direction='payment', net=1100, tax=0, business_purpose='')
+    assert suggestion(tx, history[:2])['value'] is None
+    assert suggestion(tx, history)['value'] == 'insurance'
+    assert suggestion(tx, history + [bank(w, 'unknown')])['value'] is None
+    assert 'bank_nature' not in w.svc.get_object(w.owner, w.company, 'transaction', tx['id'])
+
+
+def test_stale_bank_answer_rolls_back_caller_transaction(w):
+    first, second = [bank(w, 'unknown') for _ in range(2)]
+    with pytest.raises(DomainError) as exc, w.db.transaction() as c:
+        for row, revision in [(first, 2), (second, 1)]:
+            answer_in(w.svc, c, w.owner, w.company, row['id'], NatureAnswer(expected_revision=revision, value='wage'))
+    assert exc.value.code == 'STALE_VERSION'
+    assert w.svc.get_object(w.owner, w.company, 'transaction', first['id'])['bank_nature']['value'] == 'unknown'
+
+
+@pytest.mark.parametrize('nature,account,allowed', [('bank_fee', 'commission_expense', True), ('card_bill', 'card_payable', True),
+                                                     ('debit_card', 'supplies_expense', False), ('other_tax', 'taxes_dues_expense', False)])
+def test_only_a_nature_with_one_account_may_cover_every_party(nature, account, allowed):
+    spec = dict(name='합성', direction='payment', nature=nature, party=None, account=account, amount_limit=1200,
+                effective_from='2026-01-01', effective_to='2026-12-31', authority_ids=['a'])
+    if allowed:
+        assert BankRule(**spec).party is None
+    else:
+        with pytest.raises(ValueError, match='상대방'):
+            BankRule(**spec)

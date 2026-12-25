@@ -39,7 +39,8 @@ PLAIN_WRITES = {
             "/uploads", "/uploads/{batch}/complete", "/uploads/{batch}/cancel",
             "/documents/{document}/reprocess", "/evidence", "/imports/csv",
         ),
-        "Record factual answers only": ("/owner/onboarding", "/events/{ident}/facts"),
+        "Record factual answers only": ("/owner/onboarding", "/events/{ident}/facts", "/transactions/{ident}/bank-nature",
+                                        "/owner/bank-questions"),
         "Record transaction inputs or candidates": (
             "/transactions", "/transactions/{ident}/facts", "/transactions/{ident}/bank-fee",
             "/transactions/{ident}/evidence-links", "/events/{event_id}/crm-links",
@@ -201,6 +202,8 @@ def create_app(
     register_casework_routes(app, svc, actor)
     from .policy_routes import register_policy_routes
     register_policy_routes(app, svc, actor)
+    from .bank_routes import register_bank_routes
+    register_bank_routes(app, svc, actor)
     from .automation_routes import register_automation_routes
     register_automation_routes(app, svc, actor)
     from .operations_routes import register_operations_routes
