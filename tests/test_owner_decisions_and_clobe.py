@@ -115,6 +115,17 @@ def test_correction_rejects_stale_decision_before_import(ledger, correction_cli)
     assert _bodies(ledger) == before
 
 
+def test_correction_refuses_everything_when_a_selected_row_is_no_longer_proposed(ledger, correction_cli):
+    db, company, actor = ledger
+    selected = {x["row"]: x["token"] for x in correction_cli()["changes"]}
+    first, = [x for x in _bodies(ledger) if x["external_id"] == "notion-page:first"]
+    Service(db).cancel_transaction(actor, company, first["id"], first["revision"], "합성 취소")
+    before = _bodies(ledger)
+    with pytest.raises(subprocess.CalledProcessError):
+        correction_cli(selected)
+    assert _bodies(ledger) == before
+
+
 def test_fee_review_requires_exact_daily_multiplicity(ledger, correction_cli):
     _ingest(ledger, [
         _notion("paid", "기타출금", 250, "합성 결제", "2026-11-21"),

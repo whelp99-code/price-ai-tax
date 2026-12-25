@@ -143,7 +143,10 @@ def build_plan(db: Batch, company: str, directory: Path):
                                 against="다른 계좌에서 따로 낸 수수료인지 확인하세요."))
     for change in changes:
         change["token"] = digest([company, change])
-    return changes, drafts, review
+    settled = set(imported) | {t["id"] for t in numbered if approval_date(approvals[t["id"]]).isoformat() == t["event_date"]}
+    settled.update(ident for (ident,) in db.connection.execute(
+        "SELECT id FROM objects WHERE company_id=? AND kind='transaction' AND json_extract(body,'$.state')='CANCELLED'", (company,)))
+    return changes, drafts, review, settled
 
 
 def main() -> None:
@@ -167,9 +170,10 @@ def main() -> None:
         conn.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
         db = Batch(path, conn)
         company, actor = _ingest.owner_actor(db)
-        changes, drafts, review = build_plan(db, company, args.export_dir)
+        changes, drafts, review, settled = build_plan(db, company, args.export_dir)
         selected = [item for item in changes if item["row"] in decisions]
-        if any(decisions[item["row"]] != item["token"] for item in selected):
+        gone = decisions.keys() - {item["row"] for item in changes} - settled
+        if gone or any(decisions[item["row"]] != item["token"] for item in selected):
             parser.error("changed plan; review a fresh preview")
         backup = None
         if selected:
