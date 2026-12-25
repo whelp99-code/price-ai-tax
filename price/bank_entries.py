@@ -1,4 +1,6 @@
 """Bank facts are testimony. Only a reviewed rule can supply an account."""
+import re
+from datetime import date
 from typing import Annotated
 from pydantic import Field, StrictInt
 from .accounts import ONE_DAY_ACCOUNTS
@@ -137,6 +139,53 @@ def reuses(entry, journals):
                or set(j.get('bank_card_plans') or ()).intersection(entry.get('bank_card_plans') or ()) for j in journals)
 
 
+def trade_name(value):
+    return re.sub(r'\(주\)|㈜|주식회사|유한회사', '', normalized_id(value))
+
+
+def same_deal(bank, invoice):
+    """Money that an invoice of the same party could explain."""
+    side = {'payment': 'purchase', 'receipt': 'sale'}
+    name = trade_name(bank['counterparty'])
+    return bool(name) and name == trade_name(invoice['counterparty']) and side[bank['direction']] == invoice['direction']
+
+
+def twins(bank, invoice):
+    days = date.fromisoformat(bank['event_date']) - date.fromisoformat(invoice['event_date'])
+    return same_deal(bank, invoice) and bank['gross'] == invoice['gross'] and abs(days.days) <= 31
+
+
+def open_invoice(service, c, company, bank):
+    allocations = service.db.list(c, company, 'allocation')
+    return any(t['kind'] == 'invoice' and same_deal(bank, t) and service.invoice_settled(c, company, t['id'], allocations) < t['gross']
+               for t in service.db.list(c, company, 'transaction'))
+
+
+def rule_booked(service, c, company, journals):
+    rows = {t['id']: t for t in service.db.list(c, company, 'transaction') if t['kind'] == 'bank'}
+    return [rows[j['transaction_id']] for j in journals if j.get('bank_basis') and j.get('transaction_id') in rows]
+
+
+def booked_by_rule(service, c, company, invoice):
+    journals = service.db.list(c, company, 'journal')
+    undone = reversed_entries(journals)
+    standing = [j for j in journals if j['state'] == 'POSTED' and j['id'] not in undone]
+    return any(twins(bank, invoice) for bank in rule_booked(service, c, company, standing))
+
+
+def recorded_twice(service, c, company, entry, standing):
+    """Would bringing this entry back repeat a refund, or money already booked from the other side?"""
+    rows = {t['id']: t for t in service.db.list(c, company, 'transaction')}
+    if entry.get('refund_of'):
+        refunds = sum(rows[j['transaction_id']]['gross'] for j in [entry, *standing] if j.get('refund_of') == entry['refund_of'])
+        return refunds > rows[entry['refund_of']]['gross'] or not any(j.get('transaction_id') == entry['refund_of'] for j in standing)
+    back = rows.get(entry.get('transaction_id'))
+    if back and back['kind'] == 'invoice':
+        return any(twins(bank, back) for bank in rule_booked(service, c, company, standing))
+    booked = [rows[j['transaction_id']] for j in standing if j.get('transaction_id') in rows]
+    return any(twins(bank, t) for bank in rule_booked(service, c, company, [entry]) for t in booked if t['kind'] == 'invoice')
+
+
 def template(rules, c, company, tx, candidate):
     service = rules.service
     nature = tx['bank_nature']['value']
@@ -147,6 +196,8 @@ def template(rules, c, company, tx, candidate):
                          'own_transfer': '회사 계좌 사이 이체를 확인해 주세요.'}.get(nature, '전문 검토 필요'))
     if (nature in COMMON and nature not in ONE_DAY_ACCOUNTS) or tx.get('bank_fee'):
         raise review
+    if open_invoice(service, c, company, tx):
+        raise DomainError('INVOICE_OPEN', '이 거래처에 정산하지 않은 계산서가 있습니다. 먼저 계산서와 연결해 주세요.')
     evidence = list(tx['evidence_ids'])
     if detail:
         evidence.append(detail['evidence_id'])

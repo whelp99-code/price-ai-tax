@@ -126,6 +126,24 @@ def test_reversed_payment_frees_the_invoice_until_the_reversal_is_undone(w):
     assert error.value.code=='OVER_ALLOCATION'
 
 
+def test_paid_invoice_cannot_be_reversed_before_its_payment(w):
+    purchase=w.tx(direction='purchase',deductible=True)
+    booked=w.post(purchase)
+    bank=w.tx(kind='bank',direction='payment',net=1100,tax=0)
+    w.svc.allocate(w.owner,w.company,AllocationInput(bank_id=bank['id'],invoice_id=purchase['id'],amount=1100,reason='대금'))
+    paid=w.post(bank)
+    def undo(journal):
+        j=w.svc.reverse_journal(w.owner,w.company,journal['id'],'2026-09-13','정정',journal['revision'])
+        for who,action in [(w.owner,'validate'),(w.reviewer,'approve'),(w.owner,'post')]:
+            j=w.svc.transition_journal(who,w.company,j['id'],action,j['revision'],'확인')
+        return j
+    with pytest.raises(DomainError) as error:undo(booked)
+    assert error.value.code=='INVOICE_SETTLED'
+    undo(paid)
+    draft=next(j for j in w.svc.list_objects(w.owner,w.company,'journal') if j.get('reversal_of')==booked['id'])
+    assert w.svc.transition_journal(w.owner,w.company,draft['id'],'post',draft['revision'],'확인')['state']=='POSTED'
+
+
 def test_bank_fee_splits_payment_and_caps_allocation(w):
     purchase=w.tx(direction='purchase',deductible=True,net=10000,tax=1000,gross=11000)
     bank=w.tx(kind='bank',direction='payment',net=10500,tax=0,gross=10500,tax_category='unknown')

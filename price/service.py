@@ -417,16 +417,24 @@ class Service:
             contributors.add(self.db.get(c, company, "bank_rule", journal["policy_id"])["author"])
         return contributors
 
-    def _check_restored(self, c, company, reversal, journals):
-        """Undoing a reversal brings its entry back. Another row may have settled the same thing meanwhile."""
+    def _check_reversal(self, c, company, reversal, journals):
+        """Keep the books consistent when an entry is undone, and when undoing a reversal brings one back."""
+        from .bank_entries import recorded_twice, reuses
+        from .card_books import invoice_card_settled
         after = [{**j, "state": "POSTED"} if j["id"] == reversal["id"] else j for j in journals]
-        undone = reversed_entries(after)
-        back = reversed_entries(journals) - undone
+        was, undone = reversed_entries(journals), reversed_entries(after)
         standing = [j for j in after if j["state"] == "POSTED" and j["id"] not in undone]
+        booked = {j.get("transaction_id") for j in standing}
         allocations = self.db.list(c, company, "allocation")
-        for entry in (j for j in standing if j["id"] in back):
-            from .bank_entries import reuses
-            if reuses(entry, [j for j in standing if j["id"] != entry["id"]]):
+        for entry in (j for j in after if j["id"] in undone - was and j.get("transaction_id")):
+            ident = entry["transaction_id"]
+            if any(j.get("refund_of") == ident for j in standing):
+                raise DomainError("REFUND_STANDS", "환불 전표를 먼저 되돌려 주세요.")
+            if any(a["invoice_id"] == ident and a["bank_id"] in booked for a in allocations) or invoice_card_settled(self.db, c, company, ident):
+                raise DomainError("INVOICE_SETTLED", "이 계산서의 결제 전표를 먼저 되돌려 주세요.")
+        for entry in (j for j in standing if j["id"] in was):
+            others = [j for j in standing if j["id"] != entry["id"]]
+            if reuses(entry, others) or recorded_twice(self, c, company, entry, others):
                 raise DomainError("BANK_REUSED", "그 사이 다른 거래로 장부에 반영한 자료입니다.")
             amounts = {}
             for a in allocations:
@@ -485,7 +493,7 @@ class Service:
                     raise DomainError("INVALID_APPROVAL", "승인이 없거나 변경·만료되었습니다.")
                 journals = self.db.list(c, company, "journal")
                 if j.get("reversal_of"):
-                    self._check_restored(c, company, j, journals)
+                    self._check_reversal(c, company, j, journals)
                 if j.get("transaction_id"):
                     self._check_settlement(c, company, j["transaction_id"], journals)
                 for other in journals:
@@ -536,7 +544,12 @@ class Service:
             if tx["tax_category"] == "unknown": questions.append("과세·면세·영세 구분을 확인해 주세요.")
             if tx["direction"] == "purchase" and tx["tax_category"] == "standard" and tx["deductible"] is None:
                 questions.append("이 매입세액의 공제 가능 여부와 근거를 확인해 주세요.")
-            if tx["direction"] == "purchase" and tx["use_type"] == "expense":
+            purchase_account = "expense"
+            from .bank_entries import booked_by_rule
+            if booked_by_rule(self, c, company, tx):
+                blockers.append("같은 거래처의 같은 금액을 통장 거래로 이미 기록했습니다. 그 전표를 먼저 되돌려 주세요.")
+            # An event policy carries its own reviewed lines.
+            if tx["direction"] == "purchase" and tx["use_type"] == "expense" and tx["source"] != "policy-event":
                 from .bank_rules import BankRules
                 try:
                     purchase_account, basis = BankRules(self).purchase(c, company, tx, candidate)
@@ -585,7 +598,7 @@ class Service:
             result = self._assessment(c, company, tx)
             for case in self.db.list(c, company, "case"):
                 if case.get("transaction_id") == ident and case.get("transaction_revision") == tx["revision"] and case["state"] != "SUPERSEDED":
-                    if case["state"] != "CLOSED" and (case.get("bank_basis") != result.get("bank_basis") or tx.get("bank_nature") and any(
+                    if case["state"] != "CLOSED" and (case.get("bank_basis") != result.get("bank_basis") or any(
                             case.get(k) != v for k, v in result.items() if k != "lines")):
                         self._supersede(c, company, ident)
                         break

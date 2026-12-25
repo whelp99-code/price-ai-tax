@@ -377,3 +377,55 @@ def test_reversed_wage_frees_the_payroll_row_and_cannot_come_back_twice(w):
     with pytest.raises(DomainError) as error:
         undo(w, reversal)
     assert error.value.code == 'BANK_REUSED'
+
+
+@pytest.mark.parametrize('nature,account', [('debit_card', 'supplies_expense'), ('utilities_rent', 'building_expense'), ('invoice_settlement', 'other_payable')])
+def test_a_rule_cannot_book_money_an_open_invoice_explains(w, nature, account):
+    invoice = w.tx(direction='purchase', deductible=True, counterparty='(주)합성 상사')
+    tx = w.tx(kind='bank', direction='payment', net=600, tax=0, gross=600, business_purpose='', counterparty='주식회사 합성상사')
+    tx = w.svc.record_bank_nature(w.owner, w.company, tx['id'], NatureAnswer(expected_revision=1, value=nature))
+    assert '계산서' in w.analyze(tx)['case']['blockers'][0]
+    w.svc.cancel_transaction(w.owner, w.company, invoice['id'], invoice['revision'], '합성 취소')
+    rule = BankRules(w.svc)
+    authority = w.svc.add_authority(w.owner, w.company, AuthorityInput.model_validate(dict(
+        title='Synthetic', url='https://www.law.go.kr', effective_from='2020-01-01', effective_to='2099-12-31', excerpt='Synthetic only.', kind='sample')))
+    w.svc.review_authority(w.reviewer, w.company, authority['id'], 1, 'synthetic authority')
+    made = rule.create(w.owner, w.company, dict(name='synthetic', nature=nature, direction='payment', party=tx['counterparty'], account=account,
+        amount_limit=1200, effective_from=tx['event_date'], effective_to=tx['event_date'], authority_ids=[authority['id']]))
+    case = PolicyTruthCase.model_validate(dict(event_id=tx['id'], expected_lines=[entry(account, 'debit', 600), entry('cash', 'credit', 600)]))
+    rule.review(w.reviewer, w.company, made['id'], PolicyReview(expected_revision=1, cases=[case], reason='synthetic truth'))
+    rule.activate(w.owner, w.company, made['id'], PolicyAction(expected_revision=2, reason='trial'))
+    posted = w.post(tx)
+    late = w.tx(direction='purchase', deductible=True, counterparty='합성상사', net=600, tax=0, gross=600, tax_category='exempt')
+    assert '이미' in w.analyze(late)['case']['blockers'][0]
+    reversal = undo(w, posted)
+    assert w.post(late)['state'] == 'POSTED'
+    with pytest.raises(DomainError) as error:
+        undo(w, reversal)
+    assert error.value.code == 'BANK_REUSED'
+
+
+def test_refund_and_its_original_stay_consistent_through_reversals(w):
+    tx = bank(w, 'debit_card')
+    activate_bank(w, tx, 'entertainment_expense')
+    original = w.post(tx)
+    refund = bank(w, 'card_refund', original_id=tx['id'])
+    activate_bank(w, refund, 'entertainment_expense')
+    first = w.post(refund)
+    with pytest.raises(DomainError) as error:
+        undo(w, original)
+    assert error.value.code == 'REFUND_STANDS'
+    reversal = undo(w, first)
+    assert w.post(bank(w, 'card_refund', original_id=tx['id']))['state'] == 'POSTED'
+    with pytest.raises(DomainError) as error:
+        undo(w, reversal)
+    assert error.value.code == 'BANK_REUSED'
+
+
+def test_purchase_rule_leaves_the_event_policy_engine_alone(w):
+    engine, policy, event, _ = activated(w, enabled=True)
+    authorization = engine.evaluate(w.owner, w.company, policy['id'], event['id'])
+    with w.db.transaction() as c:
+        w.db.create(c, w.company, 'bank_rule', dict(state='ACTIVE', author=w.owner.id, spec=dict(direction='purchase', nature='purchase_invoice', party=event['display_counterparty'],
+            memo_contains=None, amount_limit=10**9, account='communication_expense', effective_from='2020-01-01', effective_to='2099-12-31', authority_ids=[])))
+    assert engine.execute(w.owner, w.company, authorization['id'])['state'] == 'POSTED'
