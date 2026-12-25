@@ -157,7 +157,10 @@ def twins(bank, invoice):
 
 def open_invoice(service, c, company, bank):
     allocations = service.db.list(c, company, 'allocation')
-    return any(t['kind'] == 'invoice' and same_deal(bank, t) and service.invoice_settled(c, company, t['id'], allocations) < t['gross']
+    journals = service.db.list(c, company, 'journal')
+    undone = reversed_entries(journals)
+    withdrawn = {j.get('transaction_id') for j in journals if j['id'] in undone}
+    return any(t['kind'] == 'invoice' and t['id'] not in withdrawn and same_deal(bank, t) and service.invoice_settled(c, company, t['id'], allocations) < t['gross']
                for t in service.db.list(c, company, 'transaction'))
 
 

@@ -429,3 +429,12 @@ def test_purchase_rule_leaves_the_event_policy_engine_alone(w):
         w.db.create(c, w.company, 'bank_rule', dict(state='ACTIVE', author=w.owner.id, spec=dict(direction='purchase', nature='purchase_invoice', party=event['display_counterparty'],
             memo_contains=None, amount_limit=10**9, account='communication_expense', effective_from='2020-01-01', effective_to='2099-12-31', authority_ids=[])))
     assert engine.execute(w.owner, w.company, authorization['id'])['state'] == 'POSTED'
+
+
+def test_a_reversed_invoice_does_not_lock_its_party(w):
+    invoice = w.post(w.tx(direction='purchase', deductible=True))
+    tx = bank(w, 'debit_card')
+    assert '계산서' in w.analyze(tx)['case']['blockers'][0]
+    undo(w, invoice)
+    activate_bank(w, tx, 'supplies_expense')
+    assert w.post(tx)['state'] == 'POSTED'

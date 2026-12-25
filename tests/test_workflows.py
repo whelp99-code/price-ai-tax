@@ -139,9 +139,11 @@ def test_paid_invoice_cannot_be_reversed_before_its_payment(w):
         return j
     with pytest.raises(DomainError) as error:undo(booked)
     assert error.value.code=='INVOICE_SETTLED'
-    undo(paid)
+    returned=undo(paid)
     draft=next(j for j in w.svc.list_objects(w.owner,w.company,'journal') if j.get('reversal_of')==booked['id'])
     assert w.svc.transition_journal(w.owner,w.company,draft['id'],'post',draft['revision'],'확인')['state']=='POSTED'
+    with pytest.raises(DomainError) as error:undo(returned)
+    assert error.value.code=='PAYMENT_INVOICE_NOT_POSTED'
 
 
 def test_bank_fee_splits_payment_and_caps_allocation(w):

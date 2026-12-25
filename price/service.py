@@ -436,6 +436,8 @@ class Service:
             others = [j for j in standing if j["id"] != entry["id"]]
             if reuses(entry, others) or recorded_twice(self, c, company, entry, others):
                 raise DomainError("BANK_REUSED", "그 사이 다른 거래로 장부에 반영한 자료입니다.")
+            if entry.get("transaction_id"):
+                self._check_settlement(c, company, entry["transaction_id"], after)
             amounts = {}
             for a in allocations:
                 if a["bank_id"] == entry.get("transaction_id"):
@@ -443,6 +445,8 @@ class Service:
             if entry.get("card_book_id"):
                 basis = self.db.get(c, company, "card_book", entry["card_book_id"])["basis"]
                 if basis.get("invoice_transaction_id"):
+                    if basis["invoice_transaction_id"] not in booked:
+                        raise DomainError("PAYMENT_INVOICE_NOT_POSTED", "연결한 매출·매입을 먼저 장부에 반영해 주세요.")
                     amounts[basis["invoice_transaction_id"]] = basis["signed_card_debt"]
             for invoice_id, amount in amounts.items():
                 if self.invoice_settled(c, company, invoice_id, allocations) + amount > self.db.get(c, company, "transaction", invoice_id)["gross"]:
