@@ -164,6 +164,37 @@ def test_fee_review_requires_exact_daily_multiplicity(ledger, correction_cli):
     assert not any(x["action"] == "fee" for x in correction_cli()["changes"])
 
 
+def test_a_confirmed_row_takes_its_invoice_number_and_its_bank_payee(ledger, correction_cli):
+    db, company, _actor = ledger
+    _ingest(ledger, [
+        _notion("named", "매입", 4400, "합성 사업", "2026-11-20", 400),
+        _notion("job", "기타출금", 250, "합성 업무", "2026-11-21"),
+    ])
+    before = {x["external_id"]: x for x in _bodies(ledger)}
+    plan = correction_cli()
+    review = {x["action"]: x for x in plan["review"]}
+    assert (review["link"]["old"], review["link"]["new"]) == ("합성 사업", "공급사")
+    assert (review["payee"]["old"], review["payee"]["new"]) == ("합성 업무", "거래처")
+    assert not {x["row"] for x in review.values()} & {x["row"] for x in plan["changes"]}
+    assert correction_cli({x["row"]: x["token"] for x in review.values()})["applied"] == 2
+    after = {x["external_id"]: x for x in _bodies(ledger)}
+    assert after["notion-page:named"] == before["notion-page:named"]
+    job, old = after["notion-page:job"], before["notion-page:job"]
+    assert (job["counterparty"], job["business_purpose"]) == ("거래처", "합성 업무")
+    assert (job["event_date"], job["gross"]) == (old["event_date"], old["gross"])
+    with db.connect() as c:
+        assert c.execute("SELECT external_id FROM external_ids WHERE namespace='hometax-approval' AND object_id=?",
+                         (before["notion-page:named"]["id"],)).fetchone()[0] == "202611202222222222222222"
+        assert db.verify_audit(c, company)["valid"]
+    assert correction_cli()["review"] == []
+
+
+def test_an_invoice_with_two_possible_rows_cannot_be_selected(ledger, correction_cli):
+    _ingest(ledger, [_notion(page, "매입", 4400, "합성 사업", "2026-11-20", 400) for page in ("one", "two")])
+    item, = correction_cli()["review"]
+    assert len(item["same_day_rows"]) == 2 and "token" not in item
+
+
 def test_owner_decisions_set_each_treatment():
     rows = [
         _notion("a", "매입", 3000500, "합성 기술료 | 2026-09-23", "2026-09-23"),

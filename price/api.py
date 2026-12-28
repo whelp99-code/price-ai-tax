@@ -206,6 +206,8 @@ def create_app(
     register_policy_routes(app, svc, actor)
     from .bank_routes import register_bank_routes
     register_bank_routes(app, svc, actor)
+    from .insight_routes import register_insight_routes
+    register_insight_routes(app, svc, actor)
     from .automation_routes import register_automation_routes
     register_automation_routes(app, svc, actor)
     from .operations_routes import register_operations_routes

@@ -2,6 +2,8 @@
 
 For --apply supply --backup-dir and --decisions containing a JSON object
 mapping each selected row to its preview token. Omitted rows stay untouched.
+Rows under "review" match by date and amount but not by name: select one only
+after the owner has said it is the same.
 """
 from __future__ import annotations
 
@@ -18,8 +20,9 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from price.clobe_ledger import (ClobePlan, _bank_facts, _imported, apply_plan, ledger_state,
+from price.clobe_ledger import (ClobePlan, _bank_facts, _imported, _plain, apply_plan, ledger_state,
                                 plan_bank, plan_invoices, unique_transactions)
+from price.bank_entries import trade_name
 from price.db import Database, digest
 from price.notion_finance_ingest import NS_APPROVAL
 from price.notion_finance_map import approval_date
@@ -86,7 +89,7 @@ def build_plan(db: Batch, company: str, directory: Path):
     legacy = [t for t in rows if t["kind"] == "invoice" and t["id"] not in approvals]
     reserved = set()
     for draft, number in payments.drafts + bills.drafts:
-        if draft.external_id in imported:
+        if draft.external_id in imported or _plain(draft.external_id) in imported:
             continue
         values = draft.model_dump(mode="json")
         if number:
@@ -96,7 +99,7 @@ def build_plan(db: Batch, company: str, directory: Path):
                        ("direction", "event_date", "net", "tax", "gross", "currency"))]
             if matches:
                 reserved.update(matches)
-                review.append({"source": draft.external_id, "same_day_rows": matches})
+                review.append({"source": number, "same_day_rows": matches, "party": draft.counterparty})
                 continue
         drafts[draft.external_id] = (draft, number)
         changes.append(dict(action="import", row=draft.external_id, old=None, new=values,
@@ -141,7 +144,24 @@ def build_plan(db: Batch, company: str, directory: Path):
                                 source=[b["transactionId"] for b in bank if _bank_facts(b)[2] == day],
                                 support="수수료를 빼면 당일 통장 내역과 일치합니다.",
                                 against="다른 계좌에서 따로 낸 수수료인지 확인하세요."))
-    for change in changes:
+    by_id = {t["id"]: t for t in rows}
+    claimed = Counter(ident for item in review for ident in item["same_day_rows"])
+    for item in review:
+        t = by_id[item["same_day_rows"][0]]
+        if len(item["same_day_rows"]) == 1 and claimed[t["id"]] == 1:
+            item.update(action="link", row=t["id"], old=t["counterparty"], new=item["party"], expected_revision=t["revision"])
+    # The bank names the payee; an old title may name the job instead.
+    for t in rows:
+        key = (t["direction"], t["gross"], date.fromisoformat(t["event_date"]))
+        if t["kind"] != "bank" or t["source"] != "notion" or source[key] != 1 or booked[key] != 1:
+            continue
+        b = next(b for b in bank if _bank_facts(b) == key)
+        names = [trade_name(b.get(k)) for k in ("businessEntityName", "transactionName", "transactionDescription")]
+        title = trade_name(t["counterparty"])
+        if b.get("transactionName") and not any(n and (n in title or title in n) for n in names):
+            review.append(dict(action="payee", row=t["id"], old=t["counterparty"], new=b["transactionName"],
+                               source=b["transactionId"], expected_revision=t["revision"]))
+    for change in changes + [item for item in review if "action" in item]:
         change["token"] = digest([company, change])
     settled = set(imported) | {t["id"] for t in numbered if approval_date(approvals[t["id"]]).isoformat() == t["event_date"]}
     settled.update(ident for (ident,) in db.connection.execute(
@@ -171,8 +191,9 @@ def main() -> None:
         db = Batch(path, conn)
         company, actor = _ingest.owner_actor(db)
         changes, drafts, review, settled = build_plan(db, company, args.export_dir)
-        selected = [item for item in changes if item["row"] in decisions]
-        gone = decisions.keys() - {item["row"] for item in changes} - settled
+        offered = changes + [item for item in review if "token" in item]
+        selected = [item for item in offered if item["row"] in decisions]
+        gone = decisions.keys() - {item["row"] for item in offered} - settled
         if gone or any(decisions[item["row"]] != item["token"] for item in selected):
             parser.error("changed plan; review a fresh preview")
         backup = None
@@ -186,6 +207,10 @@ def main() -> None:
                     apply_plan(db, actor, company, [ClobePlan(drafts=[drafts[key]])])
                 elif item["action"] == "date":
                     service.correct_event_date(actor, company, key, revision, item["source"])
+                elif item["action"] == "link":
+                    service.link_approval(actor, company, key, revision, item["source"])
+                elif item["action"] == "payee":
+                    service.correct_payee(actor, company, key, revision, item["new"])
                 else:
                     service.cancel_transaction(actor, company, key, revision, item["support"] + " " + item["token"])
     print(json.dumps(dict(changes=changes, review=review, applied=len(selected), backup=backup), ensure_ascii=False))
