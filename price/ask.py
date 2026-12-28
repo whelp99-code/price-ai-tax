@@ -36,6 +36,13 @@ def vat_dues(books: Row, as_of: date) -> list[Row]:
             for q in provisional.statement(books, date(year, 1, 1), min(as_of, date(year, 12, 31)), as_of)["vat"]["quarters"] if q["due"] > 0]
 
 
+def vat_back(books: Row, as_of: date) -> list[Row]:
+    """Quarters whose VAT comes back, until a month after their filing day."""
+    return [q for year in (as_of.year - 1, as_of.year)
+            for q in provisional.statement(books, date(year, 1, 1), min(as_of, date(year, 12, 31)), as_of)["vat"]["quarters"]
+            if q["due"] < 0 and not q["settled"] and q["due_on"] >= (as_of - timedelta(30)).isoformat()]
+
+
 def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tuple[int, list[str]]:
     """What is left of a corporate tax after the payments the bank shows this year, early or in parts, and those rows."""
     paid, shown = 0, []

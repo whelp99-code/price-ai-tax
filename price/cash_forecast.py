@@ -410,7 +410,7 @@ def _invoices(balances: Row) -> list[Row]:
             for line in p["invoices"]:
                 payments = line["payments"]
                 if (line["open"] or not line["date"] or not payments or line.get("refund")
-                        or any(x["how"] in ("amendment", "reduction") for x in payments)):
+                        or any(x["how"] in ("amendment", "reduction", "card") for x in payments)):
                     continue
                 lag = (date.fromisoformat(max(x["date"] for x in payments)) - date.fromisoformat(line["date"])).days
                 if lag >= 0:
@@ -669,7 +669,7 @@ def _basis(snapshot: Row, cut: date) -> Row:
         paid = [(p["key"], (date.fromisoformat(max(x["date"] for x in i["payments"])) - date.fromisoformat(i["date"])).days)
                 for p in balances[side]["parties"] for i in p["invoices"]
                 if i["date"] and i["payments"] and not i["open"] and not i.get("refund")
-                and all(x["how"] not in ("amendment", "reduction") for x in i["payments"])]
+                and all(x["how"] not in ("amendment", "reduction", "card") for x in i["payments"])]
         lags[side] = [(key, lag) for key, lag in paid if lag >= 0]
         opened[side] = [(p["key"], i) for p in balances[side]["parties"] for i in p["invoices"] if i["open"] > 0]
     settled = [t for t in snapshot["bank"] if (t.get("bank_nature") or {}).get("value") == "invoice_settlement"]

@@ -148,6 +148,33 @@ def one_spelling(uses: list[Purchase]) -> list[Purchase]:
     return [dict(u, cardCompany=first[issuer_name(u["cardCompany"])]) if u.get("cardCompany") else u for u in uses]
 
 
+def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: dict[str, dict]) -> dict[str, dict]:
+    """Purchase invoices that a card paid: invoice id to the check-card debit or the slip that did.
+
+    The shop must be the one that issued the invoice, the amount the same, and the days within a week. Each pays one.
+    """
+    near = lambda a, b: abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
+    who = lambda t: identities.get(t["id"], {})
+    names = lambda t: {trade_name(n) for n in (who(t).get("party"), t["counterparty"], *(who(t).get("names") or [])) if n and trade_name(n)}
+    slips = [dict(id=u["id"], date=u["usedDate"], gross=u["totalAmount"], number=u.get("memberStoreRegNumber"), names={trade_name(u.get("memberStoreName") or "")} - {""})
+             for u in uses if not is_cash(u) and u["totalAmount"] > 0]
+    debits = [dict(id=t["id"], date=t["event_date"], gross=t["gross"], number=None, names=names(t)) for t in transactions if t["kind"] == "bank" and t["direction"] == "payment" and t.get("state") != "CANCELLED"
+              and ((t.get("bank_nature") or {}).get("value") == "debit_card" or who(t).get("transfer") == "체크카드")]
+    found: dict[str, dict] = {}
+    for ways in (debits, slips):  # A debit is the money itself; its slip only tells the same again.
+        spent: set[str] = set()
+        for t in sorted((t for t in transactions if t["kind"] == "invoice" and t["direction"] == "purchase" and t["gross"] > 0 and t.get("state") != "CANCELLED"), key=lambda t: (t["event_date"], t["id"])):
+            number = who(t).get("party_id")
+            fits = [w for w in ways if w["id"] not in spent and w["gross"] == t["gross"] and near(w["date"], t["event_date"]) <= 7
+                    and (number == w["number"] if number and w["number"] else bool(names(t) & w["names"]))]
+            if fits:
+                way = min(fits, key=lambda w: (near(w["date"], t["event_date"]), w["date"], w["id"]))
+                spent.add(way["id"])
+                paid = found.setdefault(t["id"], dict(id=way["id"], date=way["date"], ids=[]))
+                paid["ids"].append(way["id"])
+    return found
+
+
 def _card(use: Purchase) -> tuple[str, str] | None:
     """One card: its issuer and the digits its mask leaves visible. Two issuers may share the last four."""
     number = _visible_end(use.get("cardNumber") or "")

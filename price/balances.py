@@ -14,9 +14,10 @@ FEES = (500,)          # Usual price of a transfer to another bank.
 MOST_FEE = 1000        # No transfer of this bank cost more; on a large sum any such fee may be inside.
 LARGE = 1_000_000
 SHORT = 1000           # A customer who pays this little less kept the transfer fee.
+LATE = 180             # Money this much before its invoice still pays it if nothing else can be meant.
 AHEAD = 31             # Days an invoice may follow the money.
 SEARCH = 14
-SURE = {"allocated", "amendment", "reduction", "exact", "fee", "combined"}
+SURE = {"allocated", "amendment", "reduction", "card", "exact", "fee", "combined"}
 
 
 def _won(value) -> int:
@@ -114,6 +115,20 @@ def _state(line: Row) -> str:
     return "confirmed" if all(p["how"] in SURE for p in line["payments"]) and not line.get("short") else "estimated"
 
 
+def _late(lines: list[Row], money: list[Row]) -> None:
+    """Money left over that moved long before the only invoice of its amount: a deposit whose invoice came late.
+
+    Where the company has another invoice or another transfer of that amount, as with a monthly fee, nobody can tell.
+    """
+    for cash in [c for c in money if c["left"]]:
+        fits = [(i, a, f) for a, f in _amounts(cash, unusual=True) for i in lines if i["open"] == a == i["total"] and i["date"] and not i.get("refund")
+                and AHEAD < (date.fromisoformat(i["date"]) - date.fromisoformat(cash["event_date"])).days <= LATE]
+        if len(fits) == 1 and sum(i["total"] == fits[0][1] for i in lines) == 1 and sum(c["gross"] == cash["gross"] for c in money) == 1:
+            line, amount, fee = fits[0]
+            _take(cash, amount, fee)
+            _pay(line, cash, amount, "late")
+
+
 def open_balances(transactions: list[Row], allocations: list[Row], as_of: date, opening: list[Row],
                   identities: dict[str, Row] | None = None, opening_date: date | dict[str, date] | None = None, companies: list[Row] = ()) -> Row:
     """companies are invoices of any time that only say who is who.
@@ -182,6 +197,12 @@ def open_balances(transactions: list[Row], allocations: list[Row], as_of: date, 
             if rest:
                 cash["left"] -= rest
                 advances.append(dict(id=cash["id"], party=cash["counterparty"], amount=rest, invoice_id=link["invoice_id"]))
+    for t in rows:
+        if (paid := t.get("card")) and paid["date"] <= today and (bill := lines.get(t["id"])) and bill["open"] == bill["total"]:
+            cash = money.get(paid["id"]) or dict(id=paid["id"], event_date=paid["date"], left=bill["open"], fee=0)
+            if cash["left"] == bill["open"]:
+                _pay(bill, cash, bill["open"], "card")
+
     def cancel(key: str, t: Row) -> None:
         """Take back the invoice an amendment names, or else one of its amount that nobody has paid."""
         own = accounts.get((t["direction"], key), [])
@@ -298,6 +319,7 @@ def open_balances(transactions: list[Row], allocations: list[Row], as_of: date, 
             amendments.remove(pair)
         own = sorted(accounts.get((side, key), []), key=lambda i: i["date"] or "")
         _settle(own, [c for c in group if c["left"]])
+        _late(own, group)
         advances += [dict(id=c["id"], party=books[side].label[key], amount=c["left"], invoice_id=None) for c in group if c["left"]]
     for cash, side, keys in shared:
         wanted = [a for a, _ in _amounts(cash)]

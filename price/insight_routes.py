@@ -54,7 +54,8 @@ def money(books: dict, as_of: date) -> dict:
         sides[side] = dict(total=owed[side]["total"], parties=parties, ids=list(dict.fromkeys(x for i in shown for r in (i, *i["payments"]) for x in (r["id"], *r.get("via", ()), *r.get("why", ())))), told=dict(amount=sum(x[1] for x in told[side]), ids=[i for ident, _, bills in told[side] for i in (ident, *bills)]))
     tax = year["corporate_tax"]
     # Long overdue: that quarter's own amount, never netted with another quarter.
-    dues = ask.vat_dues(books, as_of)
+    # What comes back stands below zero; its day is not known, so no balance counts it.
+    dues = [*ask.vat_dues(books, as_of), *ask.vat_back(books, as_of)]
     vat = dict(due=dues[0]["due"], due_on=dues[0]["due_on"], ids=dues[0]["ids"], later=[dict(due=q["due"], due_on=q["due_on"], ids=q["ids"]) for q in dues[1:]]) if dues \
         else dict(due=0, due_on=None, ids=list(dict.fromkeys([*year["vat"]["ids"], *ask.last_filing(books, as_of)])), later=[])
     # Where nothing was ever recorded the figure is unknown, as the question box says too.

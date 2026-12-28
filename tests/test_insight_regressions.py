@@ -1991,3 +1991,33 @@ def test_the_page_tells_a_lower_price_from_a_payment_and_an_open_credit_cites_wh
     page = insight_routes.money(known, DAY)
     assert [p["how"] for p in page["payable"]["parties"][0]["invoices"][0]["payments"]] == ["reduction"]
     assert page["receivable"]["total"] == -7000 and set(page["receivable"]["ids"]) == {"s", "r", "x", "b"}
+
+
+SLIP = dict(memberStoreName="가상문구", memberStoreRegNumber="1", supplyAmount=10_000, taxAmount=1000, deductionStatus="DEDUCTIBLE")
+
+
+@pytest.mark.parametrize("by,day,once", [("slip", "2026-03-02", True), ("slip", "2026-03-20", False), ("debit", "2026-03-03", True), ("both", "2026-03-02", True)])
+def test_a_purchase_with_an_invoice_and_a_card_is_one(by: str, day: str, once: bool) -> None:
+    bill = row("i", "purchase", 10_000, "2026-03-02", "가상문구", tax=1000)
+    debit = [row("d", "payment", 11_000, day, "가상문구", "debit_card")] * (by != "slip")
+    known = provisional.with_cards(books(bill, *debit, cards=[dict(card("u", day, 11_000), **SLIP)] * (by != "debit"), who={"i": dict(party="가상문구", party_id="1")} | ({"d": dict(names=["가상문구"], transfer="체크카드")} if debit else {})))
+    result = provisional.statement(known, *YEAR)
+    assert (result["profit"], insight_routes.money(known, DAY)["payable"]["total"], result["balance_check"]["difference"]) == ((-10_000, 0, 0) if once else (-20_000, 11_000, 0))
+    assert sum(q["input"] + q["card_input"] for q in result["vat"]["quarters"]) == (1000 if once else 2000)
+
+
+@pytest.mark.parametrize("bill,cash,side", [("purchase", "payment", "payable"), ("sale", "receipt", "receivable")])
+@pytest.mark.parametrize("day", ["2026-04-02", "2026-04-20", "2026-08-01"])
+def test_a_deposit_pays_the_only_invoice_of_its_amount_however_late(bill: str, cash: str, side: str, day: str) -> None:
+    known = books(row("b", cash, 110_000, "2026-03-01", "가상상사", "invoice_settlement"), row("i", bill, 100_000, day, "가상상사", tax=10_000))
+    assert (insight_routes.money(known, DAY)[side]["total"], provisional.statement(known, *YEAR)["profit"]) == (0, 100_000 if bill == "sale" else -100_000)
+
+
+def test_a_monthly_fee_is_never_paid_by_an_old_transfer() -> None:
+    rows = [row("b", "payment", 5000, "2026-03-01", "가상상사", "invoice_settlement"), *(row(f"i{n}", "purchase", 5000, f"2026-0{n}-10", "가상상사") for n in (6, 7))]
+    assert insight_routes.money(books(*rows), DAY)["payable"]["total"] == 10_000
+
+
+def test_the_page_shows_vat_that_comes_back() -> None:
+    known = books(row("s", "sale", 100_000, "2026-07-10", "가상고객", tax=10_000), row("p", "purchase", 200_000, "2026-07-12", "가상공급", tax=20_000))
+    assert insight_routes.money(known, DAY)["vat"]["due"] == answer("3분기 부가세 얼마야?", known, DAY)["figures"][0]["amount"] * -1 == -10_000

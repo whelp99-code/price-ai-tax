@@ -75,8 +75,14 @@ def load(service: Service, actor: Actor, company: str) -> Row:
                 backs.append(_taken_back(original, notes.get(t["id"]) or (end if re.fullmatch(r"\d{4}-\d\d-\d\d", end) else owner_facts.local_day(at)), at))
         identities |= {b["id"]: dict(identities[whole], transaction_id=b["id"]) for b in backs if (whole := b.get("cancels") or b["reduces"]) in identities}
         transactions += backs
-        return dict(version=version, transactions=transactions, allocations=service.allocations(c, company), identities=identities,
-                    card_uses=card_uses.one_spelling(rows(c, company, "card_use")), facts=rows(c, company, owner_facts.KIND))
+        return with_cards(dict(version=version, transactions=transactions, allocations=service.allocations(c, company), identities=identities,
+                    card_uses=card_uses.one_spelling(rows(c, company, "card_use")), facts=rows(c, company, owner_facts.KIND)))
+
+
+def with_cards(books: Row) -> Row:
+    """The same books, with the card beside each purchase invoice that it paid."""
+    paid = card_uses.paid_invoices(books["card_uses"], books["transactions"], books["identities"])
+    return dict(books, transactions=[dict(t, card=paid[t["id"]]) if t["id"] in paid else t for t in books["transactions"]])
 
 
 def as_known(books: Row, day: date) -> Row:
@@ -532,8 +538,12 @@ def _year(books: Row, year: int, seen: date) -> Row:
     reads = card_uses.repeats([u for u in cards if not card_uses.is_cash(u)])[1]  # Rows that explain why something on a day adds nothing.
     told_tax: Counter[int] = Counter()  # Slip tax of a filed quarter that the owner already told apart from the cost.
     bank_until = max((b["event_date"] for b in known if b["kind"] == "bank"), default=None)
+    by_card = {x for i in report["payable"]["parties"] for line in i["invoices"] if any(p["how"] == "card" for p in line["payments"]) for x in by_id[line["id"]]["card"]["ids"]}
     for figure in card_uses.expense_rows(cards, card_banks, seen, bank_until):
         r = dict(figure)
+        if r["id"] in by_card:  # It paid an invoice, which carries the cost and the tax.
+            reads.append((r["event_date"], r["source_ids"]))
+            continue
         if not isinstance(r["source_ids"], list) or not isinstance(r["event_date"], str):
             raise ValueError("카드 근거 또는 날짜 오류")
         if not first <= r["event_date"] <= last:

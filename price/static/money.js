@@ -51,7 +51,7 @@
       list.append(fold(party.party, won(party.total), rows => {
         for (const bill of party.invoices) {
           rows.append(line((bill.date ? day(bill.date) + ' 계산서' : '작년에서 넘어온 금액') + (bill.open < bill.total ? ` ${won(bill.total)} 중 남은 돈` : ''), won(bill.open)));
-          for (const paid of bill.payments) rows.append(line(`  ${day(paid.date)} ${paid.how === 'amendment' || paid.how === 'reduction' ? '수정계산서로 줄어듦' : '통장에서 확인'}`, won(paid.amount)));
+          for (const paid of bill.payments) rows.append(line(`  ${day(paid.date)} ${paid.how === 'amendment' || paid.how === 'reduction' ? '수정계산서로 줄어듦' : paid.how === 'card' ? '카드로 냄' : '통장에서 확인'}`, won(paid.amount)));
         }
       }));
     }
@@ -125,10 +125,11 @@
     profit.append(lines);
     const tax = element('div');
     const range = data.corporate_tax.range;
-    const vat = card(data.vat.due_on && data.vat.due_on < data.as_of ? '납부일이 지난 부가세' : '다음 부가세', won(data.vat.due), data.vat.due_on ? day(data.vat.due_on) + '까지' : '');
+    const back = data.vat.due < 0;
+    const vat = card(back ? '돌려받을 부가세' : data.vat.due_on && data.vat.due_on < data.as_of ? '납부일이 지난 부가세' : '다음 부가세', won(back ? -data.vat.due : data.vat.due), data.vat.due_on ? day(data.vat.due_on) + (back ? '까지 신고하는 분기입니다. 들어올 날을 몰라 예상 잔액에는 넣지 않았습니다.' : '까지') : '');
     if (data.vat.later.length) {
       const more = element('ul');
-      for (const q of data.vat.later) { const row = element('li'); row.append(line(day(q.due_on) + '까지', won(q.due))); more.append(row); }
+      for (const q of data.vat.later) { const row = element('li'); row.append(line(day(q.due_on) + (q.due < 0 ? '까지 신고 · 돌려받을 돈' : '까지'), won(Math.abs(q.due)))); more.append(row); }
       vat.append(more);
     }
     tax.append(card('법인세와 지방소득세 (예상)', won(data.corporate_tax.total), range ? `용도를 모르는 지출에 따라 ${won(range.low)}에서 ${won(range.high)} 사이입니다.` : ''), vat);
