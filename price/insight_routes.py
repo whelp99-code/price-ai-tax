@@ -77,11 +77,24 @@ def money(books: dict, as_of: date) -> dict:
                 balance_ids=ahead["start"]["ids"], uncertain=ahead["uncertain"],
                 **sides, unclear=owed["unclear"],
                 year=dict(revenue=year["revenue"], profit=year["profit"], profit_range=year["range"], lines=year["lines"],
-                          balance_gap=year["balance_check"]["difference"], assumptions=[f"원화가 아닌 거래 {len(books['foreign'])}건은 더하지 않았습니다."] * bool(books["foreign"]) + year["assumptions"], questions=year["open_questions"][:30]),
+                          balance_gap=year["balance_check"]["difference"], assumptions=_left_out(books) + [f"원화가 아닌 거래 {len(books['foreign'])}건은 더하지 않았습니다."] * bool(books["foreign"]) + year["assumptions"], questions=year["open_questions"][:30]),
                 vat=vat,
                 corporate_tax=dict(total=tax["total"], ids=tax["ids"], range=tax["range"], due_on=tax.get("due_on"), local_due_on=tax.get("local_due_on"),
                                    assumptions=tax["assumptions"]),
                 brief=morning_brief.text(morning_brief.brief(books, as_of, taxes, misses)))
+
+
+UPLOADS = {"card_transactions": "카드 사용", "tax_invoice_list": "세금계산서", "tax_invoice_xml": "세금계산서", "bank_statement": "통장 거래"}
+
+
+def _left_out(books: dict) -> list[str]:
+    """Files given on the upload screen wait for bookkeeping; none of their rows is in these figures yet."""
+    counts: dict[str, int] = {}
+    for kind, n in books.get("uploaded", {}).items():
+        if kind in UPLOADS:
+            counts[UPLOADS[kind]] = counts.get(UPLOADS[kind], 0) + n
+    named = ", ".join(f"{name} {n}건" for name, n in counts.items())
+    return [f"화면에서 올리신 자료({named})는 아직 이 금액에 넣지 않았습니다. 이익과 세금이 실제와 다를 수 있습니다."] if named else []
 
 
 def register_insight_routes(app, service, actor_dependency):

@@ -37,10 +37,14 @@ def vat_dues(books: Row, as_of: date) -> list[Row]:
 
 
 def vat_back(books: Row, as_of: date) -> list[Row]:
-    """Quarters whose VAT comes back, until a month after their filing day."""
+    """Quarters whose VAT comes back and has not come yet, the oldest first, also of last year.
+
+    Of a quarter before the books were opened only stray invoices are known, so it says nothing.
+    """
+    opened = max((f["date"] for f in books["facts"] if f["type"] == "opening_balance" and f.get("state", "ACTIVE") == "ACTIVE"), default="")
     return [q for year in (as_of.year - 1, as_of.year)
             for q in provisional.statement(books, date(year, 1, 1), min(as_of, date(year, 12, 31)), as_of)["vat"]["quarters"]
-            if q["due"] < 0 and not q["settled"] and q["due_on"] >= (as_of - timedelta(30)).isoformat()]
+            if q["due"] < 0 and provisional._quarter_end(year, int(q["label"][-1]) - 1).isoformat() >= opened]
 
 
 def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tuple[int, list[str]]:
@@ -792,7 +796,7 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
             shown = None
             for number in range((begin.month + 2) // 3, (end.month + 2) // 3 + 1):
                 part = next(x for x in report["vat"]["quarters"] if x["label"] == f"{begin.year}Q{number}")
-                state = "이미 낸 분기라 더 낼 돈" if part["settled"] else "낼 돈" if part["due"] >= 0 else "돌려받을 돈"
+                state = "이미 낸 분기라 더 낼 돈" if part["settled"] else "이미 돌려받은 분기라 더 받을 돈" if part.get("refunded") else "낼 돈" if part["due"] >= 0 else "돌려받을 돈"
                 one = show(f"{begin.year}년 {number}분기 부가세 {state}", abs(part["due"]), [*part["ids"], *part["closed_by"]])
                 if shown:  # Each quarter is filed by itself, so there is no sum.
                     shown["figures"] += one["figures"]

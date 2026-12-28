@@ -33,7 +33,7 @@ def _snapshot(books: Row, cut: date, *, replay: bool = False, cash_only: bool = 
     rows = [t for t in books["transactions"] if t["event_date"] <= day and t.get("state") != "CANCELLED" and t.get("currency", "KRW") == "KRW"]
     ids = {t["id"] for t in rows}
     # A replay also keeps what was still standing on the day and was withdrawn or settled only later.
-    standing = lambda f: f.get("state", "ACTIVE") == "ACTIVE" or replay and (f.get("updated_at") or "")[:10] > day
+    standing = lambda f: f.get("state", "ACTIVE") == "ACTIVE" or replay and local_day(f.get("updated_at")) > day
     facts = [f for f in books.get("facts", []) if standing(f)
              and known(f.get("said_at"))
              and (f["date"] <= day or f["type"] in PLANS and (not replay or f.get("said_at")))]

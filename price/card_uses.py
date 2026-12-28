@@ -151,34 +151,43 @@ def one_spelling(uses: list[Purchase]) -> list[Purchase]:
 def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: dict[str, dict]) -> dict[str, dict]:
     """Purchase invoices that a card paid: invoice id to the check-card debit or the slip that did.
 
-    The shop must be the one that issued the invoice, the amount the same, and the days within a week. Each pays one.
+    The shop must be the one that issued the invoice and the amount the same. The nearest day goes first. An invoice may
+    be issued until the tenth of the next month, so up to 45 days apart still pair, unless a transfer paid it. Each pays one.
     """
     near = lambda a, b: abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
     who = lambda t: identities.get(t["id"], {})
     names = lambda t: {trade_name(n) for n in (who(t).get("party"), t["counterparty"], *(who(t).get("names") or [])) if n and trade_name(n)}
+    by_card = lambda t: (t.get("bank_nature") or {}).get("value") == "debit_card" or who(t).get("transfer") == "체크카드"
+    paid = [t for t in transactions if t["kind"] == "bank" and t["direction"] == "payment" and t.get("state") != "CANCELLED"]
     slips = [dict(id=u["id"], date=u["usedDate"], gross=u["totalAmount"], number=u.get("memberStoreRegNumber"), names={trade_name(u.get("memberStoreName") or "")} - {""})
              for u in uses if not is_cash(u) and u["totalAmount"] > 0]
-    debits = [dict(id=t["id"], date=t["event_date"], gross=t["gross"], number=None, names=names(t)) for t in transactions if t["kind"] == "bank" and t["direction"] == "payment" and t.get("state") != "CANCELLED"
-              and ((t.get("bank_nature") or {}).get("value") == "debit_card" or who(t).get("transfer") == "체크카드")]
+    debits = [dict(id=t["id"], date=t["event_date"], gross=t["gross"], number=None, names=names(t)) for t in paid if by_card(t)]
+    sent = [(t["event_date"], t["gross"] - t.get("bank_fee", 0), names(t)) for t in paid if not by_card(t)]
+    bills = sorted((t for t in transactions if t["kind"] == "invoice" and t["direction"] == "purchase" and t["gross"] > 0 and t.get("state") != "CANCELLED"), key=lambda t: (t["event_date"], t["id"]))
+    wired = {t["id"] for t in bills if any(gross - t["gross"] in (0, 500) and near(day, t["event_date"]) <= 45 and names(t) & called for day, gross, called in sent)}
     found: dict[str, dict] = {}
     for ways in (debits, slips):  # A debit is the money itself; its slip only tells the same again.
         spent: set[str] = set()
-        for t in sorted((t for t in transactions if t["kind"] == "invoice" and t["direction"] == "purchase" and t["gross"] > 0 and t.get("state") != "CANCELLED"), key=lambda t: (t["event_date"], t["id"])):
-            number = who(t).get("party_id")
-            fits = [w for w in ways if w["id"] not in spent and w["gross"] == t["gross"] and near(w["date"], t["event_date"]) <= 7
-                    and (number == w["number"] if number and w["number"] else bool(names(t) & w["names"]))]
-            if fits:
-                way = min(fits, key=lambda w: (near(w["date"], t["event_date"]), w["date"], w["id"]))
-                spent.add(way["id"])
-                paid = found.setdefault(t["id"], dict(id=way["id"], date=way["date"], ids=[]))
-                paid["ids"].append(way["id"])
+        done: set[str] = set()
+        for reach in (7, 45):
+            for t in bills:
+                if t["id"] in done or reach > 7 and t["id"] in wired:
+                    continue
+                number = who(t).get("party_id")
+                fits = [w for w in ways if w["id"] not in spent and w["gross"] == t["gross"] and near(w["date"], t["event_date"]) <= reach
+                        and (number == w["number"] if number and w["number"] else bool(names(t) & w["names"]))]
+                if fits:
+                    way = min(fits, key=lambda w: (near(w["date"], t["event_date"]), w["date"], w["id"]))
+                    spent.add(way["id"])
+                    done.add(t["id"])
+                    found.setdefault(t["id"], dict(id=way["id"], date=way["date"], ids=[]))["ids"].append(way["id"])
     return found
 
 
 def _card(use: Purchase) -> tuple[str, str] | None:
     """One card: its issuer and the digits its mask leaves visible. Two issuers may share the last four."""
     number = _visible_end(use.get("cardNumber") or "")
-    return (issuer_name(use.get("cardCompany")), number) if number else None
+    return (issuer_name(use.get("cardCompany")), number + use.get("apart", "")) if number else None
 
 
 def _one_card(a: Purchase, b: Purchase) -> bool:
@@ -355,11 +364,32 @@ def _bank_rows(transactions: list[Bank], as_of: date, *nature: str) -> list[Bank
             and date.fromisoformat(t["event_date"]) <= as_of]
 
 
+def _told_apart(uses: dict[str, Purchase]) -> dict[str, Purchase]:
+    """Mark cards of one issuer that end alike but whose other visible digits differ, or two cards would be one."""
+    masks = defaultdict(set)
+    for use in uses.values():
+        if number := _card(use):
+            masks[number].add(use["cardNumber"])
+    apart: dict[tuple, str] = {}
+    for number, seen in masks.items():
+        cards: list[list[str]] = []
+        for mask in sorted(seen, key=lambda m: (-len(re.sub(r"\D", "", m)), m)):
+            fits = [c for c in cards if all(_same_card(mask, other) is not False for other in c)]
+            if len(fits) == 1:
+                fits[0].append(mask)
+            else:  # A mask that shows too little to choose between two cards stays one of its own.
+                cards.append([mask])
+        if len(cards) > 1:
+            apart |= {(number, mask): f"#{n}" for n, card in enumerate(cards) for mask in card}
+    return {uid: dict(use, apart=mark) if (mark := apart.get((_card(use), use.get("cardNumber")))) else use for uid, use in uses.items()}
+
+
 def _matches(card_uses: list[Purchase], transactions: list[Bank], as_of: date) -> tuple[
         dict[str, Purchase], list[Bank], dict[str, str], dict[str, list[str]], dict[str, str]]:
     """Purchases, bank rows, pairs, open candidates, and the pairs that the shop's name itself shows."""
     uses = {u["id"]: u for u in without_repeats([u for u in card_uses if date.fromisoformat(u["usedDate"]) <= as_of and u.get("currency", "KRW") == "KRW" and not is_cash(u)])
             if u["totalAmount"]}
+    uses = _told_apart(uses)
     banks = _bank_rows(transactions, as_of, "debit_card", "card_refund")
     by_amount = defaultdict(list)
     for uid, use in uses.items():

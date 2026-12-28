@@ -119,7 +119,9 @@ def _late(lines: list[Row], money: list[Row]) -> None:
     """Money left over that moved long before the only invoice of its amount: a deposit whose invoice came late.
 
     Where the company has another invoice or another transfer of that amount, as with a monthly fee, nobody can tell.
+    The invoices stay open then, but as many transfers as there are such invoices were paid ahead: no cost of their own.
     """
+    ahead: set[str] = set()
     for cash in [c for c in money if c["left"]]:
         fits = [(i, a, f) for a, f in _amounts(cash, unusual=True) for i in lines if i["open"] == a == i["total"] and i["date"] and not i.get("refund")
                 and AHEAD < (date.fromisoformat(i["date"]) - date.fromisoformat(cash["event_date"])).days <= LATE]
@@ -127,6 +129,9 @@ def _late(lines: list[Row], money: list[Row]) -> None:
             line, amount, fee = fits[0]
             _take(cash, amount, fee)
             _pay(line, cash, amount, "late")
+        elif free := [i["id"] for i, _, _ in fits if i["id"] not in ahead]:
+            ahead.add(free[0])
+            cash["ahead_of"] = [i["id"] for i, _, _ in fits]
 
 
 def open_balances(transactions: list[Row], allocations: list[Row], as_of: date, opening: list[Row],
@@ -320,7 +325,7 @@ def open_balances(transactions: list[Row], allocations: list[Row], as_of: date, 
         own = sorted(accounts.get((side, key), []), key=lambda i: i["date"] or "")
         _settle(own, [c for c in group if c["left"]])
         _late(own, group)
-        advances += [dict(id=c["id"], party=books[side].label[key], amount=c["left"], invoice_id=None) for c in group if c["left"]]
+        advances += [dict(id=c["id"], party=books[side].label[key], amount=c["left"], invoice_id=None, ahead_of=c.get("ahead_of", [])) for c in group if c["left"]]
     for cash, side, keys in shared:
         wanted = [a for a, _ in _amounts(cash)]
         fits = [k for k in keys if any(i["open"] in wanted for i in accounts.get((side, k), []))]

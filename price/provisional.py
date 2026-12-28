@@ -76,7 +76,8 @@ def load(service: Service, actor: Actor, company: str) -> Row:
         identities |= {b["id"]: dict(identities[whole], transaction_id=b["id"]) for b in backs if (whole := b.get("cancels") or b["reduces"]) in identities}
         transactions += backs
         return with_cards(dict(version=version, transactions=transactions, allocations=service.allocations(c, company), identities=identities,
-                    card_uses=card_uses.one_spelling(rows(c, company, "card_use")), facts=rows(c, company, owner_facts.KIND)))
+                    card_uses=card_uses.one_spelling(rows(c, company, "card_use")), facts=rows(c, company, owner_facts.KIND),
+                    uploaded=dict(Counter(r["kind"] for r in rows(c, company, "source_record") if r.get("lifecycle") == "CURRENT"))))
 
 
 def with_cards(books: Row) -> Row:
@@ -292,6 +293,7 @@ def _year(books: Row, year: int, seen: date) -> Row:
                     settles.setdefault(line["id"], []).extend(line["via"])
                 if line.get("short"):
                     difference(line, line["short"] * (-1 if side == "receivable" else 1), "송금 차액")
+    prepaid = {a["id"]: a["ahead_of"] for a in report["advances"] if a.get("ahead_of")}
     for advance in report["advances"]:
         if advance["invoice_id"]:
             settles.setdefault(advance["id"], []).append(advance["invoice_id"])
@@ -493,7 +495,11 @@ def _year(books: Row, year: int, seen: date) -> Row:
         if value == "own_transfer":
             transfers.append((b, -amount if out else amount))
             continue
-        if ident in linked and out:
+        if ident in prepaid and out and value in (None, "unknown", "invoice_settlement"):
+            totals["advance"] += amount  # One of these invoices holds the cost; which one is not known.
+            settles.setdefault(ident, []).extend(prepaid[ident])
+            ask(b, amount, "같은 금액의 계산서가 여럿이라 어느 계산서의 대금인지 확인 필요")
+        elif ident in linked and out:
             add(None, amount, "unknown", b)
         elif value in CARDS:
             continue  # Counted below with the purchases it paid for.
@@ -681,8 +687,12 @@ def statement(books: Row, start: date, end: date, paid_through: date | None = No
             before, balance = max(0, balance), balance + amount
             totals["days"] += (max(0, balance) - before) * ((end - date.fromisoformat(day)).days + 1)
     quarters = {i: q for i, q in y["quarters"].items() if _quarter(first) <= i <= _quarter(last)}
-    for q in quarters.values():
+    came = [r for r in y["known"] if r["kind"] == "bank" and r["direction"] == "receipt" and (r.get("bank_nature") or {}).get("value") in ("vat", "tax_refund")]
+    for i, q in quarters.items():
         q["due"] = 0 if q["settled"] else q["output"] - q["input"] - q["card_input"]
+        if q["due"] < 0 and (back := next((r for r in came if r["gross"] == -q["due"] and r["event_date"] > _quarter_end(start.year, i).isoformat()), None)):
+            came.remove(back)
+            q.update(due=0, refunded=True, status="confirmed", ids=[*q["ids"], back["id"]], closed_by=[*q["closed_by"], back["id"]])
     vat = dict(quarters=list(quarters.values()), due=sum(q["due"] for q in quarters.values()),
                ids=list(dict.fromkeys(i for q in quarters.values() for i in q["ids"])),
                assumptions=["공제 여부 미표시 일반 매입세금계산서는 공제로 추정"] if any(

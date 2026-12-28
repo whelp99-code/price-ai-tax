@@ -222,3 +222,10 @@ def test_a_card_number_inside_an_invoice_number_is_refused(number: str, refused:
             plan_invoices([_invoice(number, 1100)], set(), AFTER)
     else:
         assert plan_invoices([_invoice(number, 1100)], set(), AFTER).drafts
+
+
+def test_the_snapshot_counts_uploaded_rows_that_still_stand(w: World) -> None:
+    with w.db.transaction() as c:
+        for n, state in enumerate(("CURRENT", "CURRENT", "SUPERSEDED")):
+            w.db.create(c, w.company, "source_record", {"kind": "card_transactions", "row": n, "lifecycle": state})
+    assert provisional.load(w.svc, w.owner, w.company)["uploaded"] == {"card_transactions": 2}
