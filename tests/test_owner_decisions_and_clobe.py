@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from price.bank_entries import NatureAnswer
 from price.clobe_ledger import apply_plan, cancelled_after_recording, ledger_state, pending_count, plan_bank, plan_invoices
 from price.db import Database
 from price.models import CompanyInput
@@ -361,3 +362,20 @@ def test_no_decisions_keeps_the_previous_mapping():
     mapped = map_snapshot([row]).loaded[0]
     assert isinstance(mapped, Mapped)
     assert (mapped.draft.use_type, mapped.draft.business_purpose) == ("expense", "")
+
+
+def test_reading_an_unchanged_page_again_keeps_the_corrected_payee_and_the_answer(ledger):
+    db, company, actor = ledger
+    pages = [_notion("a", "기타출금", 10500, "합성 사업 대금", "2026-11-14")]
+    _ingest(ledger, pages)
+    row, = _bodies(ledger)
+    svc = Service(db)
+    svc.correct_payee(actor, company, row["id"], row["revision"], "실제 받은 사람")
+    svc.record_bank_nature(actor, company, row["id"], NatureAnswer(expected_revision=row["revision"] + 1, value="wage"))
+    before, = _bodies(ledger)
+    _ingest(ledger, pages)
+    after, = _bodies(ledger)
+    assert (after["counterparty"], after["bank_nature"], after["revision"]) == ("실제 받은 사람", before["bank_nature"], before["revision"])
+    _ingest(ledger, [_notion("a", "기타출금", 11500, "합성 사업 대금", "2026-11-14")])
+    changed, = _bodies(ledger)
+    assert (changed["gross"], changed["counterparty"]) == (11500, "실제 받은 사람")

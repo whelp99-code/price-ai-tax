@@ -148,43 +148,51 @@ def one_spelling(uses: list[Purchase]) -> list[Purchase]:
     return [dict(u, cardCompany=first[issuer_name(u["cardCompany"])]) if u.get("cardCompany") else u for u in uses]
 
 
-def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: dict[str, dict]) -> dict[str, dict]:
-    """Purchase invoices that a card paid: invoice id to the check-card debit or the slip that did.
+def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: dict[str, dict], bills: list[dict]) -> dict[str, dict]:
+    """Of the bills no bank money pays, those a card paid: invoice id to the check-card debit or the slip that did.
 
     The shop must be the one that issued the invoice and the amount the same. The nearest day goes first. An invoice may
-    be issued until the tenth of the next month, so up to 45 days apart still pair. An invoice that a transfer paid is left
-    to the transfer. Each pays one.
+    be issued until the tenth of the next month, so up to 45 days apart still pair. One purchase pays one invoice, however
+    many records tell of it, and a refunded one pays none.
     """
     near = lambda a, b: abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
     who = lambda t: identities.get(t["id"], {})
     names = lambda t: {trade_name(n) for n in (who(t).get("party"), t["counterparty"], *(who(t).get("names") or [])) if n and trade_name(n)}
-    by_card = lambda t: (t.get("bank_nature") or {}).get("value") == "debit_card" or who(t).get("transfer") == "체크카드"
-    paid = [t for t in transactions if t["kind"] == "bank" and t["direction"] == "payment" and t.get("state") != "CANCELLED"]
-    slips = [dict(id=u["id"], date=u["usedDate"], gross=u["totalAmount"], number=u.get("memberStoreRegNumber"), names={trade_name(u.get("memberStoreName") or "")} - {""})
-             for u in uses if not is_cash(u) and u["totalAmount"] > 0]
-    debits = [dict(id=t["id"], date=t["event_date"], gross=t["gross"], number=None, names=names(t)) for t in paid if by_card(t)]
-    sent = [(t["event_date"], t["gross"] - t.get("bank_fee", 0), names(t)) for t in paid if not by_card(t) and (t.get("bank_nature") or {}).get("value") in (None, "unknown", "invoice_settlement")]
-    bills = sorted((t for t in transactions if t["kind"] == "invoice" and t["direction"] == "purchase" and t["gross"] > 0 and t.get("state") != "CANCELLED"), key=lambda t: (t["event_date"], t["id"]))
-    wired: set[str] = set()  # Each transfer explains one invoice, the nearest; only the others can have been paid by card.
-    for day, gross, called in sorted(sent, key=lambda s: s[:2]):
-        if own := [t for t in bills if t["id"] not in wired and gross - t["gross"] in (0, 500) and near(day, t["event_date"]) <= 45 and names(t) & called]:
-            wired.add(min(own, key=lambda t: (near(day, t["event_date"]), t["event_date"], t["id"]))["id"])
+    nature = lambda t: (t.get("bank_nature") or {}).get("value")
+    by_card = lambda t: t["direction"] == "payment" and (nature(t) == "debit_card" or who(t).get("transfer") == "체크카드" and nature(t) in (None, "unknown"))
+    if not bills:
+        return {}
+    banks = [dict(t, bank_nature=dict(value="debit_card")) if by_card(t) else t for t in transactions if t["kind"] == "bank" and t.get("state") != "CANCELLED"]
+    last = max([t["event_date"] for t in transactions] + [u["usedDate"] for u in uses])
+    known, _, links, reverse, _ = _matches(uses, banks, date.fromisoformat(last))
+    own, linked = _check_cards(known, links), set(links.values())
+    shop = lambda u: {trade_name(u.get("memberStoreName") or "")} - {""}
+    undone: set[str] = set()
+    for back in (u for u in known.values() if u["totalAmount"] < 0):
+        same = [u for u in known.values() if u["id"] not in undone and u["totalAmount"] == -back["totalAmount"] and u["usedDate"] <= back["usedDate"] and _one_card(u, back)
+                and (u.get("memberStoreRegNumber") == back.get("memberStoreRegNumber") if u.get("memberStoreRegNumber") and back.get("memberStoreRegNumber") else shop(u) & shop(back))]
+        undone.update(u["id"] for u in sorted(same, key=lambda u: (u["usedDate"], u["id"]))[-1:])
+    debits = [t for t in banks if nature(t) == "debit_card" and t["direction"] == "payment"]
+    for back in (t for t in banks if nature(t) == "card_refund" and t["direction"] == "receipt"):
+        same = [t for t in debits if t["id"] not in undone and t["gross"] == back["gross"] and t["event_date"] <= back["event_date"] and names(t) & names(back)]
+        undone.update(t["id"] for t in sorted(same, key=lambda t: (t["event_date"], t["id"]))[-1:])
+    ways = []
+    for t in debits:
+        slip = known.get(links.get(t["id"], ""))
+        ways.append(dict(ids=[t["id"], *([slip["id"]] if slip else [])], date=t["event_date"], gross=t["gross"], number=slip and slip.get("memberStoreRegNumber"), names=names(t) | (shop(slip) if slip else set())))
+    ways += [dict(ids=[u["id"]], date=u["usedDate"], gross=u["totalAmount"], number=u.get("memberStoreRegNumber"), names=shop(u)) for u in known.values()
+             if u["totalAmount"] > 0 and u["id"] not in linked and u["id"] not in reverse and _card(u) not in own]  # Those are told by the bank.
+    ways = [w for w in ways if not undone & set(w["ids"])]
     found: dict[str, dict] = {}
-    for ways in (debits, slips):  # A debit is the money itself; its slip only tells the same again.
-        spent: set[str] = set()
-        done: set[str] = set()
-        for reach in (7, 45):
-            for t in bills:
-                if t["id"] in done or t["id"] in wired:
-                    continue
-                number = who(t).get("party_id")
-                fits = [w for w in ways if w["id"] not in spent and w["gross"] == t["gross"] and near(w["date"], t["event_date"]) <= reach
-                        and (number == w["number"] if number and w["number"] else bool(names(t) & w["names"]))]
-                if fits:
-                    way = min(fits, key=lambda w: (near(w["date"], t["event_date"]), w["date"], w["id"]))
-                    spent.add(way["id"])
-                    done.add(t["id"])
-                    found.setdefault(t["id"], dict(id=way["id"], date=way["date"], ids=[]))["ids"].append(way["id"])
+    for reach in (7, 45):
+        for t in sorted((t for t in bills if t["id"] not in found), key=lambda t: (t["event_date"], t["id"])):
+            number = who(t).get("party_id")
+            fits = [w for w in ways if w["gross"] == t["gross"] and near(w["date"], t["event_date"]) <= reach
+                    and (number == w["number"] if number and w["number"] else bool(names(t) & w["names"]))]
+            if fits:
+                way = min(fits, key=lambda w: (near(w["date"], t["event_date"]), w["date"], w["ids"]))
+                ways.remove(way)
+                found[t["id"]] = dict(id=way["ids"][0], date=way["date"], ids=way["ids"])
     return found
 
 

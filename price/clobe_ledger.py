@@ -362,10 +362,9 @@ def cancelled_after_recording(db: Database, company: str, plan: ClobePlan) -> li
                 if tx.get("state") == "CANCELLED" or not (0 <= net <= tx["net"] and 0 <= tax <= tx["tax"]) or before + item["gross"] > tx["gross"]:
                     continue
                 plan.conflicts = [x for x in plan.conflicts if x["id"] != item["amendment"]]
-                if (tx["id"], number) not in parts:
-                    parts[tx["id"], number] = item["gross"]
-                    results.append({"id": item["id"], "gross": item["gross"], "reason": "reduced in part", "to_note": tx["id"], "day": item["day"],
-                                    "part": {"amendment": number, "net": net, "tax": tax, "gross": item["gross"]}})
+                parts[tx["id"], number] = item["gross"]
+                results.append({"id": item["id"], "gross": item["gross"], "reason": "reduced in part; the ledger keeps the full invoice", "to_note": tx["id"], "day": item["day"],
+                                "part": {"amendment": number, "net": net, "tax": tax, "gross": item["gross"]}})
                 continue
             plan.conflicts = [x for x in plan.conflicts if x["id"] != item["amendment"]]
             if tx.get("state") == "CANCELLED":
@@ -417,8 +416,6 @@ def apply_plan(db: Database, actor: Actor, company: str, plans: Iterable[ClobePl
                 if "transaction_id" not in item:
                     if "to_note" in item:
                         _note_amendment(db, actor, company, item["to_note"], item.get("day") or plan.amended_on[item["id"]], item.get("part"))
-                        if "part" in item:
-                            continue  # The reports count it; nothing is left for a person to do.
                     plan.conflicts.append(item)
                     continue
                 try:

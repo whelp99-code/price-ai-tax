@@ -272,7 +272,9 @@ class Service:
             if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
                 raise DomainError("POSTED_TRANSACTION", "이미 확정한 거래의 거래처는 바꿀 수 없습니다.")
             changed = self.db.replace(c, company, "transaction", ident, {
-                **tx, "counterparty": payee, "business_purpose": without_card_numbers(tx["business_purpose"] or tx["counterparty"])}, expected_revision)
+                **tx, "counterparty": payee, "business_purpose": without_card_numbers(tx["business_purpose"] or tx["counterparty"]),
+                # What the source page says, so that reading the same page again changes nothing.
+                "payee_corrected": tx.get("payee_corrected") or {k: tx[k] for k in ("counterparty", "business_purpose")}}, expected_revision)
             self._supersede(c, company, ident)
             self.db.audit(c, company, actor.id, "transaction.payee_corrected", ident,
                           {"old": without_card_numbers(tx["counterparty"]), "new": payee, "revision": changed["revision"]})

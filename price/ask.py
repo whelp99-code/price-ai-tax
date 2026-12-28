@@ -52,7 +52,9 @@ def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tup
     paid, shown = 0, []
     linked = {a["bank_id"] for a in books["allocations"] if not a.get("released_by")}
     for t in books["transactions"]:
-        if t["kind"] != "bank" or t["direction"] != "payment" or t.get("state") == "CANCELLED" or not f"{due[:4]}-01-01" <= t["event_date"] <= as_of.isoformat():
+        # The interim payment of August is of the same tax, though it left the bank in the year before its day.
+        interim = label == "법인세" and f"{int(due[:4]) - 1}-07-01" <= t["event_date"] < f"{due[:4]}-01-01"
+        if t["kind"] != "bank" or t["direction"] != "payment" or t.get("state") == "CANCELLED" or not (interim or f"{due[:4]}-01-01" <= t["event_date"]) or t["event_date"] > as_of.isoformat():
             continue
         value = (t.get("bank_nature") or {}).get("value")
         if t["id"] in linked or value not in (None, "unknown", "other_tax", "corporate_tax"):
@@ -61,7 +63,7 @@ def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tup
         named = cash_forecast.says_tax(said, label)
         by_size = (value in ("other_tax", "corporate_tax") and abs(t["gross"] - t.get("bank_fee", 0) - amount) * 10 <= amount and not any(cash_forecast.says_tax(said, k) for k in ("법인세", "법인지방소득세"))
                    and (date.fromisoformat(due) - date.fromisoformat(t["event_date"])).days <= 45)
-        if named or by_size:
+        if named or by_size and not interim:
             paid += t["gross"] - t.get("bank_fee", 0)
             shown.append(t["id"])
     left = amount - paid
@@ -69,9 +71,9 @@ def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tup
 
 
 def last_filing(books: Row, as_of: date) -> list[str]:
-    """What shows that the last quarter of the year before is paid."""
-    q = provisional.statement(books, date(as_of.year - 1, 1, 1), date(as_of.year - 1, 12, 31), as_of)["vat"]["quarters"][-1]
-    return [*q["ids"], *q["closed_by"]] if q["closed_by"] else []
+    """What shows that nothing is left of the quarters of the year before."""
+    quarters = provisional.statement(books, date(as_of.year - 1, 1, 1), date(as_of.year - 1, 12, 31), as_of)["vat"]["quarters"]
+    return list(dict.fromkeys(x for q in quarters if q["closed_by"] for x in (*q["ids"], *q["closed_by"])))
 
 
 def told_beside(books: Row, as_of: date) -> dict[str, list[tuple[str, int, list[str]]]]:

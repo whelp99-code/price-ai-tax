@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from price import provisional
+from price.bank_questions import GroupAnswer, groups, save_group
 from price.clobe_ledger import _plain, apply_plan, cancelled_after_recording, plan_invoices
 from price.db import Database
 from price.models import AllocationInput, CompanyInput
@@ -167,11 +168,11 @@ def test_a_named_partial_amendment_makes_the_invoice_smaller_once(w: World) -> N
     more = {**less, "id": "TEST-C", "totalAmount": -8800, "supplyValue": -8000, "taxAmount": -800}
     for _ in range(2):
         plan = plan_invoices([whole, less], set(), AFTER)
-        assert apply_plan(w.db, w.owner, w.company, [plan])["voided"] == 0 and plan.conflicts == []
+        assert apply_plan(w.db, w.owner, w.company, [plan])["voided"] == 0 and [x["to_note"] for x in plan.conflicts]  # The reports count it, and a person hears of it.
         assert read_invoices(w) == [(DAYS[0], 11_000), (DAYS[1], -4400)]
     plan = plan_invoices([whole, less, more], set(), AFTER)  # Together more than the invoice: a person must look.
     apply_plan(w.db, w.owner, w.company, [plan])
-    assert len(plan.conflicts) == 1 and len(read_invoices(w)) == 2
+    assert len(plan.conflicts) == 2 and len(read_invoices(w)) == 2
 
 
 def test_an_old_cancellation_outside_the_window_gets_its_day_too(w: World) -> None:
@@ -229,3 +230,18 @@ def test_the_snapshot_counts_uploaded_rows_that_still_stand(w: World) -> None:
         for n, state in enumerate(("CURRENT", "CURRENT", "SUPERSEDED")):
             w.db.create(c, w.company, "source_record", {"kind": "card_transactions", "row": n, "lifecycle": state})
     assert provisional.load(w.svc, w.owner, w.company)["uploaded"] == {"card_transactions": 2}
+
+
+def test_the_owner_can_confirm_a_tax_the_books_found_by_themselves(w: World) -> None:
+    made = [w.tx(kind="bank", direction="payment", tax=0, gross=1000) for _ in range(2)]
+    with w.db.transaction() as c:
+        for tx in made:
+            now_ = w.db.get(c, w.company, "transaction", tx["id"])
+            w.db.replace(c, w.company, "transaction", tx["id"], dict(now_, bank_nature=dict(value="vat", origin="automatic")), now_["revision"])
+    with w.db.connect() as c:
+        found = [g for g in groups(w.svc, c, w.company) if {r["id"] for r in g["rows"]} & {tx["id"] for tx in made}]
+    assert found and all(g["automatic"] and g["suggestion"] in g["choices"] for g in found)
+    for g in found:
+        save_group(w.svc, w.owner, w.company, GroupAnswer(rows=[{k: r[k] for k in ("id", "expected_revision")} for r in g["rows"]], answer=g["suggestion"]))
+    kept = [w.svc.get_object(w.owner, w.company, "transaction", tx["id"])["bank_nature"] for tx in made]
+    assert {(k["value"], k["origin"]) for k in kept} == {("vat", "owner")}

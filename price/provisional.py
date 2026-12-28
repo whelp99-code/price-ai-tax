@@ -81,8 +81,20 @@ def load(service: Service, actor: Actor, company: str) -> Row:
 
 
 def with_cards(books: Row) -> Row:
-    """The same books, with the card beside each purchase invoice that it paid."""
-    paid = card_uses.paid_invoices(books["card_uses"], books["transactions"], books["identities"])
+    """The same books, with the card beside each purchase invoice that it paid.
+
+    The bank and a person's allocations come first: a card can only have paid an invoice that no such money explains.
+    """
+    rows = [t for t in books["transactions"] if t.get("currency", "KRW") == "KRW"]
+    if not rows or not (books["card_uses"] or any(t["kind"] == "bank" for t in rows)):
+        return books
+    told = [f for f in books["facts"] if f["type"] == "opening_balance" and f["balance_type"] in ("receivable", "payable") and f.get("state", "ACTIVE") in ("ACTIVE", "SETTLED")]
+    latest = {f["balance_type"]: max(o["date"] for o in told if o["balance_type"] == f["balance_type"]) for f in told}
+    since = {"sale": latest.get("receivable", ""), "purchase": latest.get("payable", "")}
+    last = date.fromisoformat(max(t["event_date"] for t in rows))
+    report = _settlements(dict(books, facts=[f for f in told if f["date"] == latest[f["balance_type"]]]), rows, last, since)[0]
+    unpaid = {i["id"] for p in report["payable"]["parties"] for i in p["invoices"] if i["open"] == i["total"] > 0 and not i.get("refund")}
+    paid = card_uses.paid_invoices(books["card_uses"], rows, books["identities"], [t for t in rows if t["id"] in unpaid and t["kind"] == "invoice"])
     return dict(books, transactions=[dict(t, card=paid[t["id"]]) if t["id"] in paid else t for t in books["transactions"]])
 
 
@@ -158,7 +170,7 @@ def _vat(start: date, end: date, banks: list[Row]) -> dict[int, Row]:
         while due.weekday() >= 5:
             due += timedelta(days=1)
         quarters[i] = dict(label=f"{start.year}Q{i+1}", due_on=due.isoformat(), output=0, input=0,
-                           card_input=0, card_tax=0, settled_less=0, paid=0, payment_ids=[], closed_by=[], ids=[], status="estimated", settled=False,
+                           card_input=0, card_tax=0, card_credit=0, settled_less=0, paid=0, payment_ids=[], closed_by=[], ids=[], status="estimated", settled=False,
                            input_status="confirmed", estimated_input=0, estimated_input_ids=[])
     for b in banks:
         if b["direction"] == "payment" and (b.get("bank_nature") or {}).get("value") == "vat":
@@ -181,25 +193,58 @@ def _vat(start: date, end: date, banks: list[Row]) -> dict[int, Row]:
     return {i: q for i, q in quarters.items() if _quarter(start.isoformat()) <= i <= _quarter(end.isoformat())}
 
 
-def _left_unpaid(quarters: dict[int, Row], told_tax: Counter[int]) -> dict[int, int]:
-    """Quarters that their payment does not cover, and what of it they got.
+def _vat_left(quarters: dict[int, Row], told_tax: Counter[int], refunds: list[Row]) -> dict[int, tuple[int | None, list[str]]]:
+    """Quarters that payments and refunds do not leave as they look: what each got, or None if its refund came, and the refunds.
 
-    A payment smaller than the bills say still closes its quarter if card tax can explain the gap. A half-year may be
-    paid at once, so an unpaid first quarter is closed too if both together fit; one that fits its own quarter pays only that.
+    The law settles a half-year as one: a preliminary payment counts toward it, and a refund may be of both quarters.
+    Less than the bills say still closes it if card tax can explain the gap. If it does not cover both quarters, the
+    payment is of its own quarter first, and what exceeds that is of the earlier one.
     """
-    found: dict[int, int] = {}
-    tax = lambda i: quarters[i]["output"] - quarters[i]["input"]
-    cards = lambda i: quarters[i]["card_tax"] + told_tax[i]
-    for i, q in quarters.items():
-        if not q["paid"]:
+    found: dict[int, tuple[int | None, list[str]]] = {}
+    year, spare = int(quarters[0]["label"][:4]), sorted(refunds, key=lambda r: (r["event_date"], r["id"]))
+
+    def take(after: str, until: str, back: int, slack: int) -> list[Row]:
+        got: list[Row] = []
+        for r in list(spare) if back > 0 else ():
+            if after < r["event_date"] <= until and sum(x["gross"] for x in got) + r["gross"] < back + slack + 10:
+                got.append(r)
+                spare.remove(r)
+        return got
+
+    for a, b in ((0, 1), (2, 3)):
+        (ta, ca, da, pa), (tb, cb, db, pb) = ((q["output"] - q["input"], q["card_tax"] + told_tax[i], q["card_credit"], q["paid"]) for i, q in ((a, quarters[a]), (b, quarters[b])))
+        middle, end, until = (_quarter_end(year, i).isoformat() for i in (a, b, b + 2))
+        early = take(middle, end, pa - ta + da, ca - da)
+        came = sum(r["gross"] for r in early)
+        filed = pb > 0
+        pb = min(pb, max(0, ta + tb - pa + came))  # The final payment is what the return says: more than the bills is no claim.
+        late = take(end, until, pa + pb - came - ta - tb + da + db, ca + cb - da - db)
+        came += sum(r["gross"] for r in late)
+        ids = [r["id"] for r in (*early, *late)]
+        if not filed and not late:  # Only the first quarter was filed so far.
+            if early:
+                found[a] = (None if pa - ta + da - came < 10 else pa - came, ids)
+            elif pa and ta - pa >= max(10, ca + 1):
+                found[a] = (pa, [])
+            elif pa - ta >= 10 and ta > 0 and tb:  # Paid ahead for the half-year; by itself it makes no refund.
+                found[b] = (min(pa - ta, tb - db) if tb > db else pa - ta if tb < 0 else 0, [])
             continue
-        gap, before = tax(i) - q["paid"], i - 1 if i % 2 and i - 1 in quarters and not quarters[i - 1]["paid"] and tax(i - 1) > 0 else None
-        if before is not None:
-            if not 0 <= gap < 10 and gap + tax(before) < max(10, cards(i) + cards(before) + 1):
-                continue
-            found[before] = max(0, -gap)
-        if gap >= max(10, cards(i) + 1):  # The tax office drops what is under ten won.
-            found[i] = q["paid"]
+        gap = ta + tb - pa - pb + came
+        if came:
+            back, first = max(0, da + db - gap), max(0, pa - ta + da)
+            rest = min(back, max(0, first - came))  # The oldest is refunded first, and what the other quarter owes is taken off.
+            found[a] = (None if rest < 10 else ta - da + rest, ids)
+            found[b] = (None if back - rest < 10 else tb - db + back - rest, ids)
+            continue
+        exact = not pa and ta >= 10 and 0 <= tb - pb < 10
+        if not exact and gap < max(10, ca + cb + 1):  # The tax office drops what is under ten won.
+            continue
+        ra, rb = ta - pa, 0 if exact else tb - pb
+        ra, rb = (0, rb + ra) if ra < 0 else (ra + rb, 0) if rb < 0 else (ra, rb)
+        if ra >= (max(10, ca + 1) if pa else 10):
+            found[a] = (ta - ra, [])
+        if rb >= max(10, cb + 1):
+            found[b] = (tb - rb, [])
     return found
 
 
@@ -242,7 +287,7 @@ def _purposes(questions: list[Row]) -> list[Row]:
     return list(largest.values())
 
 
-def _year(books: Row, year: int, seen: date, unpaid: dict[int, int] | None = None) -> Row:
+def _year(books: Row, year: int, seen: date, unpaid: dict[int, tuple[int | None, list[str]]] | None = None) -> Row:
     """Everything the year counts, each amount once and on its own day, matched over all that is known on `seen`.
 
     A period is a cut of these entries, so its months always add up to it.
@@ -291,8 +336,13 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, int] | None = Non
     for ident, back in undone.items():
         proof.setdefault(ident, []).append(back)
     quarters = _vat(start, end, [r for r in known if r["kind"] == "bank" and r["id"] not in linked])  # Money a person gave to an invoice is no tax.
-    for i, got in (unpaid or {}).items():
-        quarters[i].update(settled=False, status="estimated", got=got)
+    for i, (got, came_back) in (unpaid or {}).items():
+        q = quarters[i]
+        if got is None:
+            q.update(refunded=not q["settled"], status="confirmed")
+        else:
+            q.update(settled=False, status="estimated", got=got)
+        q.update(ids=[*q["ids"], *came_back], closed_by=[*q["closed_by"], *came_back])
     entries, rules, questions = [], {}, []
     owner_flows: dict[str, list[tuple[str, int]]] = {}
     assumed: list[tuple[str, int]] = []
@@ -592,6 +642,7 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, int] | None = Non
             told = next((f for f in facts if f.get("link") == r["id"] and f["type"] in owner_facts.DIRECTIONS), None)
             if told and r["id"] not in linked and r["deductionStatus"] == "DEDUCTIBLE" and use.get("taxAmount"):
                 # The owner named what it bought; the card slip still carries the tax.
+                q["card_credit"] += use["taxAmount"]
                 if not (q["settled"] and told.get("tax")):  # A cost told without its tax is already net of it.
                     q["card_tax"] += use["taxAmount"]
                 else:
@@ -602,6 +653,7 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, int] | None = Non
                         add("card_vat_credit", -use["taxAmount"], "confirmed", r)
             continue
         credit = use["taxAmount"] if not q["settled"] and r["deductionStatus"] == "DEDUCTIBLE" else 0
+        q["card_credit"] += use["taxAmount"] if r["deductionStatus"] == "DEDUCTIBLE" else 0
         if q["settled"] and r["deductionStatus"] == "DEDUCTIBLE":
             r["source_ids"] = [*r["source_ids"], *q["closed_by"]]
         q["card_input"] += credit
@@ -656,31 +708,43 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, int] | None = Non
     for u in receipts:
         q = quarters[_quarter(u["usedDate"])]
         q["card_tax"] += u["taxAmount"]
+        q["card_credit"] += u["taxAmount"]
         q["ids"].append(u["id"])
         if not q["settled"]:
             q["card_input"] += u["taxAmount"]
             add("card_vat_credit", -u["taxAmount"], "confirmed", dict(id=u["id"], event_date=u["usedDate"]))
     # A filed period is closed by its payment. If less was paid than the bills say, the rest is not owed any more:
     # the filing took it off. Which purchases it took off is not known, so it is an estimate and no card credit.
-    if unpaid is None and (short := _left_unpaid(quarters, told_tax)):
+    refunded = [r for r in known if r["kind"] == "bank" and r["direction"] == "receipt" and r["id"] not in linked and (r.get("bank_nature") or {}).get("value") in ("vat", "tax_refund")]
+    if unpaid is None and (short := _vat_left(quarters, told_tax, refunded)):
         return _year(books, year, seen, short)
     cards_until = max((u["usedDate"] for u in cards), default="")
-    for i in unpaid or {}:
-        if quarters[i]["paid"] and cards_until < _quarter_end(year, i).isoformat():
-            partly.append((_quarter_end(year, i).isoformat(), f"{i + 1}분기 부가세는 계산보다 적게 냈습니다. 카드 기록이 분기 끝까지 없어, 남은 금액은 카드로 공제받은 세금일 수 있습니다."))
     halves = []
-    for i, last_quarter in quarters.items():
-        if last_quarter["paid"] and last_quarter["settled"]:
-            filed = [q for j, q in quarters.items() if j == i or i % 2 and j == i - 1 and not q["paid"] and q["settled"]]
-            taken = sum(q["output"] - q["input"] for q in filed) - last_quarter["paid"]
-            apart = sum(told_tax[j] for j, q in quarters.items() if any(q is x for x in filed))
-            if 0 < taken <= sum(q["card_tax"] for q in filed) + apart:
-                last_quarter["settled_less"] = taken
-                taken -= min(taken, apart)
-                half = i - i % 2
-                if taken:
-                    halves.append(dict(start=f"{year}-{3 * half + 1:02}-01", end=_quarter_end(year, half + 1).isoformat(), amount=taken,
-                                   ids=[*last_quarter["payment_ids"], *(x for q in filed for x in q["ids"])]))
+    for a, b in ((0, 1), (2, 3)):
+        pair = [quarters[a], quarters[b]]
+        for i, q in ((a, pair[0]), (b, pair[1])):
+            if q.get("got") is not None and any(x["paid"] for x in pair) and cards_until < _quarter_end(year, i).isoformat():
+                partly.append((_quarter_end(year, i).isoformat(), f"{i + 1}분기 부가세는 계산보다 적게 냈습니다. 카드 기록이 분기 끝까지 없어, 남은 금액은 카드로 공제받은 세금일 수 있습니다."))
+        filed = [q for q in (pair if pair[1]["paid"] else pair[:1]) if q["settled"]]
+        if not any(q["paid"] for q in filed) or any(q.get("refunded") for q in pair):
+            continue
+        taken = sum(q["output"] - q["input"] - q["paid"] for q in filed)
+        apart = sum(told_tax[i] for i in (a, b) if any(quarters[i] is q for q in filed))
+        if 0 < taken <= sum(q["card_tax"] for q in filed) + apart:
+            filed[-1]["settled_less"] = taken
+            taken -= min(taken, apart)
+            if taken:
+                halves.append(dict(start=f"{year}-{3 * a + 1:02}-01", end=_quarter_end(year, b).isoformat(), amount=taken,
+                                   ids=[*(x for q in filed for x in q["payment_ids"]), *(x for q in filed for x in q["ids"])]))
+    for a, b in ((0, 1), (2, 3)):  # What one quarter owes depends on the bills of both once money moved for the half-year.
+        pair = [quarters[a], quarters[b]]
+        if any(q["closed_by"] or q.get("got") is not None for q in pair):
+            shared = list(dict.fromkeys(x for q in pair for x in (*q["ids"], *q["closed_by"])))
+            closing = list(dict.fromkeys(x for q in pair for x in q["closed_by"]))
+            for q in pair:
+                q["ids"] = shared
+                if q["settled"] or q.get("refunded") or q.get("got") is not None:
+                    q["closed_by"] = closing
     return dict(told_open=told_open, card_ids=[x for g in issuers.values() for x in g["source_ids"]], entries=entries, halves=halves, quarters=quarters, rules=rules, questions=questions, assumed=assumed, partly=partly, totals=totals,
                 unproven=unproven, owner_flows=owner_flows, differences=differences, report=report, opening=opening, whole=whole, known=known,
                 rows=rows, settles=settles, reads=reads, facts=facts, cards=cards, by_id=by_id)
@@ -717,12 +781,9 @@ def statement(books: Row, start: date, end: date, paid_through: date | None = No
             before, balance = max(0, balance), balance + amount
             totals["days"] += (max(0, balance) - before) * ((end - date.fromisoformat(day)).days + 1)
     quarters = {i: q for i, q in y["quarters"].items() if _quarter(first) <= i <= _quarter(last)}
-    came = [r for r in y["known"] if r["kind"] == "bank" and r["direction"] == "receipt" and (r.get("bank_nature") or {}).get("value") in ("vat", "tax_refund")]
-    for i, q in quarters.items():
-        q["due"] = 0 if q["settled"] else q["output"] - q["input"] - q["card_input"] - q.pop("got", 0)
-        if q["due"] < 0 and (back := next((r for r in came if r["gross"] == -q["due"] and r["event_date"] > _quarter_end(start.year, i).isoformat()), None)):
-            came.remove(back)
-            q.update(due=0, refunded=True, status="confirmed", ids=[*q["ids"], back["id"]], closed_by=[*q["closed_by"], back["id"]])
+    for q in quarters.values():
+        got = q.pop("got", 0)
+        q["due"] = 0 if q["settled"] or q.get("refunded") else q["output"] - q["input"] - q["card_input"] - got
     vat = dict(quarters=list(quarters.values()), due=sum(q["due"] for q in quarters.values()),
                ids=list(dict.fromkeys(i for q in quarters.values() for i in q["ids"])),
                assumptions=["공제 여부 미표시 일반 매입세금계산서는 공제로 추정"] if any(

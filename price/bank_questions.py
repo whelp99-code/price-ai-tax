@@ -38,7 +38,7 @@ def groups(service, c, company):
     for (_, automatic_value), history in buckets.items():
         pending = []
         for tx in history:
-            if tx['id'] in booked or (not automatic_value and (tx.get('bank_nature') or tx['id'] in allocated)):
+            if tx['id'] in booked or tx['id'] in allocated or (not automatic_value and tx.get('bank_nature')):
                 continue
             try:
                 service._locked(c, company, tx['event_date'])
@@ -51,6 +51,8 @@ def groups(service, c, company):
             continue
         hint = suggestion(pending[0], history)
         options = labels(pending[0]['direction'])
+        if automatic_value and automatic_value not in options.values():  # A tax found by itself: the owner may confirm it.
+            options = {choices(pending[0]['direction'])[automatic_value]: automatic_value} | options
         if not hint['mixed']:
             hint = suggestion(pending[0], [t for t in history if t.get('bank_nature', {}).get('origin') == 'owner'])
         selected = next((label for label, key in options.items() if key == hint['value']), None)
@@ -74,7 +76,8 @@ def save_group(service, actor, company, data: GroupAnswer):
         group = next((g for g in groups(service, c, company) if ids <= {r['id'] for r in g['rows']}), None)
         if group is None or len(ids) != len(data.rows):
             raise DomainError('BANK_GROUP_CHANGED', '거래 목록이 달라졌습니다. 다시 확인해 주세요.')
-        value = labels(group['direction']).get(data.answer)
+        named = {label: key for key, label in choices(group['direction']).items()} | labels(group['direction'])
+        value = named.get(data.answer) if data.answer in group['choices'] else None
         if not value:
             raise DomainError('BANK_CHOICE', '목록에서 답을 골라 주세요.', 422)
         for row in data.rows:

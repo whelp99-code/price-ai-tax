@@ -54,7 +54,7 @@ def _tx_fields(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _same_business(body: Mapping[str, Any], draft: TransactionInput) -> bool:
-    current = TransactionInput.model_validate(_tx_fields(body)).model_dump(mode="json")
+    current = TransactionInput.model_validate({**_tx_fields(body), **(body.get("payee_corrected") or {})}).model_dump(mode="json")
     return current == draft.model_dump(mode="json")
 
 
@@ -209,6 +209,9 @@ def _replace_draft(
         current = db.get(c, company, "transaction", object_id)
         # The fee was recorded in the ledger, not on the page: keep it while it is still part of a larger payment.
         fee = {"bank_fee": current["bank_fee"]} if draft.direction == "payment" and current.get("bank_fee", 0) < draft.gross and "bank_fee" in current else {}
+        corrected = current.get("payee_corrected")
+        if corrected and all(values[k] == corrected[k] for k in corrected):  # The page still names the old payee.
+            fee |= {"payee_corrected": corrected, **{k: current[k] for k in corrected}}
         db.replace(
             c,
             company,
