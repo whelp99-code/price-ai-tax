@@ -54,7 +54,7 @@ def _tx_fields(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _same_business(body: Mapping[str, Any], draft: TransactionInput) -> bool:
-    current = TransactionInput.model_validate(_tx_fields(body)).model_dump(mode="json")
+    current = TransactionInput.model_validate({**_tx_fields(body), **(body.get("payee_corrected") or {})}).model_dump(mode="json")
     return current == draft.model_dump(mode="json")
 
 
@@ -209,6 +209,9 @@ def _replace_draft(
         current = db.get(c, company, "transaction", object_id)
         # The fee was recorded in the ledger, not on the page: keep it while it is still part of a larger payment.
         fee = {"bank_fee": current["bank_fee"]} if draft.direction == "payment" and current.get("bank_fee", 0) < draft.gross and "bank_fee" in current else {}
+        corrected = current.get("payee_corrected")
+        if corrected and all(values[k] == corrected[k] for k in corrected):  # The page still names the old payee.
+            fee |= {"payee_corrected": corrected, **{k: current[k] for k in corrected}}
         db.replace(
             c,
             company,
@@ -221,6 +224,7 @@ def _replace_draft(
             "UPDATE external_ids SET body_hash=? WHERE company_id=? AND namespace=? AND external_id=?",
             (body_hash, company, NS_PAGE, draft.external_id),
         )
+        db.audit(c, company, author, "transaction.source_updated", object_id, {"source_hash": body_hash})
 
 
 def _quarantine(db: Database, actor: Actor, company: str, item: Mapped | Hold, reason: str, edited: str, approval: str) -> dict[str, Any]:

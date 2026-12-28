@@ -240,6 +240,48 @@ class Service:
                           {"revision": changed["revision"], "reason": "승인번호 기준 날짜 정정"})
             return changed
 
+    def link_approval(self, actor, company, ident, expected_revision, approval):
+        """The owner says this row is that tax invoice, although the names differ."""
+        from .notion_finance_ingest import NS_APPROVAL
+        from .notion_finance_map import approval_date
+
+        with self.db.transaction() as c:
+            self.auth.guard(c, actor, company, WRITERS)
+            tx = self.db.active_transaction(c, company, ident)
+            self._locked(c, company, tx["event_date"])
+            if tx["revision"] != expected_revision:
+                raise DomainError("STALE_VERSION", "거래가 변경되었습니다. 다시 확인하세요.")
+            if tx["kind"] != "invoice" or approval_date(approval).isoformat() != tx["event_date"]:
+                raise DomainError("APPROVAL_MISMATCH", "승인번호와 거래가 맞지 않습니다.")
+            if c.execute("SELECT 1 FROM external_ids WHERE company_id=? AND namespace=? AND (external_id=? OR object_id=?)",
+                         (company, NS_APPROVAL, approval, ident)).fetchone():
+                raise DomainError("APPROVAL_LINKED", "이미 연결된 승인번호나 거래입니다.")
+            c.execute("INSERT INTO external_ids VALUES(?,?,?,?,?)", (company, NS_APPROVAL, approval, tx["source_hash"], ident))
+            self.db.audit(c, company, actor.id, "transaction.approval_linked", ident, {"approval": approval})
+
+    def correct_payee(self, actor, company, ident, expected_revision, payee):
+        """Name who the bank paid. The old title stays as the purpose."""
+        from .bank_entries import without_card_numbers
+        payee = without_card_numbers(payee)
+        with self.db.transaction() as c:
+            self.auth.guard(c, actor, company, WRITERS)
+            tx = self.db.active_transaction(c, company, ident)
+            self._locked(c, company, tx["event_date"])
+            if tx["kind"] != "bank":
+                raise DomainError("BANK_REQUIRED", "통장 거래를 선택해 주세요.")
+            if any(j.get("transaction_id") == ident and j["state"] == "POSTED" for j in self.db.list(c, company, "journal")):
+                raise DomainError("POSTED_TRANSACTION", "이미 확정한 거래의 거래처는 바꿀 수 없습니다.")
+            changed = self.db.replace(c, company, "transaction", ident, {
+                **tx, "counterparty": payee, "business_purpose": without_card_numbers(tx["business_purpose"] or tx["counterparty"]),
+                # What the source page says, so that reading the same page again changes nothing.
+                "payee_corrected": tx.get("payee_corrected") or {k: tx[k] for k in ("counterparty", "business_purpose")}}, expected_revision)
+            self._supersede(c, company, ident)
+            self.db.audit(c, company, actor.id, "transaction.payee_corrected", ident,
+                          {"old": without_card_numbers(tx["counterparty"]), "new": payee, "revision": changed["revision"]})
+            # The independent approval check tracks fact editors by this action.
+            self.db.audit(c, company, actor.id, "transaction.facts_updated", ident,
+                          {"revision": changed["revision"], "reason": "통장 기준 거래처 정정"})
+
     def update_facts(self, actor, company, ident, data: FactsInput):
         with self.db.transaction() as c:
             self.auth.guard(c, actor, company, WRITERS)

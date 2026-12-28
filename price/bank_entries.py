@@ -1,6 +1,7 @@
 """Bank facts are testimony. Only a reviewed rule can supply an account."""
 import re
-from datetime import date
+from functools import lru_cache
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated
 from pydantic import Field, StrictInt
 from .accounts import ONE_DAY_ACCOUNTS
@@ -8,6 +9,7 @@ from .casework import normalized_id
 from .db import DomainError, digest, now
 from .journal_lineage import reversed_entries
 from .models import Input, Money, Text
+from .owner_decisions import ADVANCE_PURPOSE
 
 PAYMENTS = {
     'debit_card': '체크카드 사용', 'card_bill': '카드값 결제', 'wage': '직원 월급',
@@ -24,9 +26,10 @@ def choices(direction: str) -> dict[str, str]:
     return (PAYMENTS if direction == 'payment' else RECEIPTS) | COMMON
 
 
-def group_key(tx):
-    party = normalized_id(tx['counterparty'])
-    memo = ' '.join((tx.get('memo') or tx['business_purpose']).casefold().split())
+def group_key(tx, *, trade=False):
+    # Reviewed rules retain their exact party scope; insight history uses trade names.
+    party = trade_name(tx['counterparty']) if trade else normalized_id(tx['counterparty'])
+    memo = ' '.join((tx.get('memo') or tx.get('business_purpose') or '').casefold().split())
     return (party if party and party != '표시없음' else tx['id'], tx['direction'], memo)
 
 
@@ -34,6 +37,7 @@ def suggestion(tx, history):
     key = group_key(tx)
     prior = [row['bank_nature']['value'] for row in history
              if row['kind'] == 'bank' and row.get('bank_nature') and row['id'] != tx['id']
+             and row['bank_nature'].get('origin') != 'automatic'
              and row.get('state') != 'CANCELLED' and group_key(row) == key]
     mixed = len(set(prior)) > 1
     value = prior[0] if not mixed and len(prior) >= 3 else None
@@ -63,6 +67,8 @@ def answer_in(service, c, actor, company, ident, data: NatureAnswer):
     if data.value not in choices(tx['direction']):
         raise DomainError('BANK_NATURE', '입출금 방향과 답변을 확인해 주세요.', 422)
     fact = dict(value=data.value, answered_by=actor.id, answered_at=now(), origin=role)
+    if (before := tx.get('bank_nature') or {}).get('value') == data.value and before.get('kind'):
+        fact['kind'] = before['kind']  # Confirming a use says nothing against the expense found for it.
     if tx.get('bank_nature', {}).get('value') != data.value:
         tx.pop('bank_detail', None)
     updated = service.db.replace(c, company, 'transaction', ident, {**tx, 'bank_nature': fact}, data.expected_revision)
@@ -138,8 +144,34 @@ def reuses(entry, journals):
                or set(j.get('bank_card_plans') or ()).intersection(entry.get('bank_card_plans') or ()) for j in journals)
 
 
-def trade_name(value):
-    return re.sub(r'\(주\)|㈜|주식회사|유한회사', '', normalized_id(value))
+def stated(tx: dict) -> dict:
+    """An advance the owner declared before the row was imported carries no answer field, but it is an answer."""
+    if tx.get("kind") == "bank" and not tx.get("bank_nature") and tx.get("use_type") == "other" and tx.get("business_purpose") == ADVANCE_PURPOSE:
+        return dict(tx, bank_nature=dict(value="owner_related", kind="owner_advance", origin="owner"))
+    return tx
+
+
+KST = timezone(timedelta(hours=9))
+
+
+def korean_time(at: str) -> str:
+    """The Korean clock without a zone, as the bank prints it."""
+    at = at.replace(" ", "T", 1)
+    if len(at) > 10 and (when := datetime.fromisoformat(at)).tzinfo:
+        return when.astimezone(KST).replace(tzinfo=None).isoformat(timespec="minutes" if re.match(r"[^T ]+[T ]\d\d:\d\d(?!:)", at) else "microseconds" if "." in at else "auto")
+    return at
+
+
+_CARD_NUMBER = re.compile(r"\d(?:[^\d가-힣]*\d){12,}")  # Whatever separates the digits, short of Korean words.
+
+
+def without_card_numbers(text: str) -> str:
+    return _CARD_NUMBER.sub("[번호 지움]", text)
+
+
+@lru_cache(maxsize=65536)
+def trade_name(value: str | None) -> str:
+    return re.sub(r'\(주\)|㈜|주식회사|유한회사|[\W_]', '', normalized_id(value))
 
 
 def same_deal(bank, invoice):

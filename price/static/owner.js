@@ -21,19 +21,22 @@ async function request(path, options={}) {
   return result;
 }
 function post(path, data) { return request(prefix(path), {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(data)}); }
-function showLogin() { state.controller?.abort(); discardDiscrepancySession(); state.csrf = ''; state.company = ''; $('#owner-workspace').hidden = true; $('#account-controls').hidden = true; $('#owner-login').hidden = false; }
+function showLogin() { state.controller?.abort(); discardDiscrepancySession(); window.forgetMoney?.(); state.csrf = ''; state.company = ''; $('#owner-workspace').hidden = true; $('#account-controls').hidden = true; $('#owner-login').hidden = false; }
 async function acceptSession(result) {
   discardDiscrepancySession();
+  window.forgetMoney?.();
   state.csrf = result.csrf; state.companies = result.companies || [];
   const select = $('#owner-company'); select.replaceChildren();
   for (const company of state.companies) { const item = element('option', company.name); item.value = company.id; select.append(item); }
   if (!state.companies.length) throw new Error('이 계정에 연결된 회사가 없습니다. 운영자 확인이 필요합니다.');
   state.company = state.companies[0].id;
   $('#owner-login').hidden = true; $('#owner-workspace').hidden = false; $('#account-controls').hidden = false;
+  chooseView('money');
+  refreshMoney();
   await refresh();
 }
 function chooseView(view) {
-  $('.intro').hidden = view === 'questions';
+  $('.intro').hidden = view === 'questions' || view === 'money';
   for (const node of document.querySelectorAll('.owner-view')) node.hidden = node.id !== 'view-' + view;
   for (const node of document.querySelectorAll('[data-view]')) node.setAttribute('aria-selected', String(node.dataset.view === view));
 }
