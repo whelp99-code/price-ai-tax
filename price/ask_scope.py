@@ -4,6 +4,7 @@ A name, a thing or an hour the books cannot separate is usually a word the examp
 replaced by a sign, and where the sign stands tells small talk from a condition. scripts/train_ask_intent.py learns
 this from the same synthetic examples; nothing is sent anywhere.
 """
+import gzip
 import json
 import re
 from array import array
@@ -12,7 +13,7 @@ from functools import cache
 from math import exp, sqrt
 from pathlib import Path
 
-WEIGHTS = Path(__file__).parent / "ask_scope_weights.json"
+WEIGHTS = Path(__file__).parent / "ask_scope_weights.json.gz"
 PART = 0.2             # From here on the question is asked back: one tap costs less than a misleading total.
 DOUBT = 0.03           # From here on a total says that it is not the part.
 _STEM = re.compile(r"(?:한테서|에게서|한테|에게|에서|에다가|에다|으로|까지|부터|이랑|하고|에는|엔|에|로|은|는|이|가|을|를|도|만|의|와|과|랑|들|님|네|씨|마다|요)$")
@@ -73,7 +74,7 @@ def marks(text: str, known: frozenset[str] | set[str]) -> set[str]:
 
 @cache
 def _learned() -> tuple[frozenset[str], dict[str, float], dict[str, int], array, float]:
-    saved = json.loads(WEIGHTS.read_text(encoding="utf-8"))
+    saved = json.loads(gzip.decompress(WEIGHTS.read_bytes()))
     weights = array("b")
     weights.frombytes(b64decode(saved["weights"]))
     return frozenset(saved["words"]), saved["telling"], {m: i for i, m in enumerate(saved["marks"])}, weights, saved["scale"]

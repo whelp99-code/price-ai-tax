@@ -1,8 +1,9 @@
 """What a spoken Korean question asks for, learned from written examples on this computer.
 
 The examples are synthetic and nothing is sent anywhere. scripts/train_ask_intent.py turns
-ask_examples.jsonl into ask_weights.json. A close call is asked back instead of guessed.
+ask_examples.jsonl into ask_weights.json.gz. A close call is asked back instead of guessed.
 """
+import gzip
 import json
 import re
 from array import array
@@ -14,7 +15,7 @@ from pathlib import Path
 from .ask_scope import familiar
 
 HERE = Path(__file__).parent
-EXAMPLES, WEIGHTS = HERE / "ask_examples.jsonl", HERE / "ask_weights.json"
+EXAMPLES, WEIGHTS = HERE / "ask_examples.jsonl", HERE / "ask_weights.json.gz"
 SURE = 0.4             # Leaving one style of examples out: 96% answered at once, 95% of them right.
 LABELS = {
     "balance": "지금 통장 잔액", "receivable": "아직 받을 돈", "payable": "아직 줄 돈", "sales": "매출", "purchases": "매입",
@@ -50,7 +51,7 @@ def marks(text: str, by_words: str) -> set[str]:
 
 @cache
 def _learned() -> tuple[list[str], dict[str, int], array, float]:
-    saved = json.loads(WEIGHTS.read_text(encoding="utf-8"))
+    saved = json.loads(gzip.decompress(WEIGHTS.read_bytes()))
     weights = array("b")
     weights.frombytes(b64decode(saved["weights"]))
     return saved["intents"], {m: i for i, m in enumerate(saved["marks"])}, weights, saved["scale"]

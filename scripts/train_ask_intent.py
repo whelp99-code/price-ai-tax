@@ -1,5 +1,6 @@
-"""Learn ask_weights.json and ask_scope_weights.json from price/ask_examples.jsonl. The same examples give the same files."""
+"""Learn ask_weights.json.gz and ask_scope_weights.json.gz from price/ask_examples.jsonl. The same examples give the same files."""
 import hashlib
+import gzip
 import json
 import random
 import sys
@@ -25,6 +26,11 @@ def by_words(question: str) -> str:
     except ValueError:
         pass
     return read_by_words(phrase)
+
+
+def save_weights(path, model):
+    raw = (json.dumps(model, ensure_ascii=False) + "\n").encode("utf-8")
+    path.write_bytes(gzip.compress(raw, compresslevel=9, mtime=0))
 
 
 def learn(items: list[tuple[set[str], str]], seen: int = SEEN) -> tuple[list[str], list[str], list[list[float]]]:
@@ -86,10 +92,10 @@ def main() -> None:
     examples = [json.loads(line) for line in raw.decode().splitlines()]
     intents, names, weights = learn([(marks(heard(x["q"]), by_words(x["q"])), x["intent"]) for x in examples if x["intent"] != "part"])
     scale, packed = pack(weights)
-    WEIGHTS.write_text(json.dumps(dict(examples=hashlib.sha256(raw).hexdigest(), intents=intents, scale=scale, marks=names,
-                                       weights=packed), ensure_ascii=False) + "\n", encoding="utf-8")
+    save_weights(WEIGHTS, dict(examples=hashlib.sha256(raw).hexdigest(), intents=intents, scale=scale, marks=names,
+                                       weights=packed))
     scope = learn_scope([(heard(x["q"]), x["intent"] == "part") for x in examples if x["intent"] not in ("refuse", "outside")])
-    ask_scope.WEIGHTS.write_text(json.dumps(dict(examples=hashlib.sha256(raw).hexdigest(), **scope), ensure_ascii=False) + "\n", encoding="utf-8")
+    save_weights(ask_scope.WEIGHTS, dict(examples=hashlib.sha256(raw).hexdigest(), **scope))
     print(json.dumps(dict(examples=len(examples), marks=len(names), scope_marks=len(scope["marks"]), words=len(scope["words"]),
                           bytes=[p.stat().st_size for p in (WEIGHTS, ask_scope.WEIGHTS)])))
 

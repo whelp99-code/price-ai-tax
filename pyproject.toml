@@ -19,7 +19,7 @@ price = "price.cli:main"
 include = ["price*"]
 
 [tool.setuptools.package-data]
-price = ["static/*", "schema.sql", "rt_registration.json", "ask_examples.jsonl", "ask_weights.json", "ask_scope_weights.json"]
+price = ["static/*", "schema.sql", "rt_registration.json", "ask_examples.jsonl", "ask_weights.json.gz", "ask_scope_weights.json.gz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

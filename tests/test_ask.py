@@ -1,3 +1,4 @@
+import gzip
 import json
 from copy import deepcopy
 from datetime import date
@@ -180,8 +181,8 @@ def test_an_unknown_word_in_a_long_question_is_named_not_silently_dropped(books:
 
 
 def test_the_learned_weights_belong_to_the_examples_beside_them() -> None:
-    saved = json.loads(WEIGHTS.read_text(encoding="utf-8"))
-    scope = json.loads(ask_scope.WEIGHTS.read_text(encoding="utf-8"))
+    saved = json.loads(gzip.decompress(WEIGHTS.read_bytes()))
+    scope = json.loads(gzip.decompress(ask_scope.WEIGHTS.read_bytes()))
     assert saved["examples"] == scope["examples"] == sha256(EXAMPLES.read_bytes()).hexdigest()
 
 
