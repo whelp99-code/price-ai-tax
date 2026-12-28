@@ -224,6 +224,7 @@ def _replace_draft(
             "UPDATE external_ids SET body_hash=? WHERE company_id=? AND namespace=? AND external_id=?",
             (body_hash, company, NS_PAGE, draft.external_id),
         )
+        db.audit(c, company, author, "transaction.source_updated", object_id, {"source_hash": body_hash})
 
 
 def _quarantine(db: Database, actor: Actor, company: str, item: Mapped | Hold, reason: str, edited: str, approval: str) -> dict[str, Any]:

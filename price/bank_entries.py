@@ -67,6 +67,8 @@ def answer_in(service, c, actor, company, ident, data: NatureAnswer):
     if data.value not in choices(tx['direction']):
         raise DomainError('BANK_NATURE', '입출금 방향과 답변을 확인해 주세요.', 422)
     fact = dict(value=data.value, answered_by=actor.id, answered_at=now(), origin=role)
+    if (before := tx.get('bank_nature') or {}).get('value') == data.value and before.get('kind'):
+        fact['kind'] = before['kind']  # Confirming a use says nothing against the expense found for it.
     if tx.get('bank_nature', {}).get('value') != data.value:
         tx.pop('bank_detail', None)
     updated = service.db.replace(c, company, 'transaction', ident, {**tx, 'bank_nature': fact}, data.expected_revision)

@@ -85,6 +85,9 @@ def with_cards(books: Row) -> Row:
 
     The bank and a person's allocations come first: a card can only have paid an invoice that no such money explains.
     """
+    # What the bank printed as a check card is one, also before anybody answers what it was for.
+    seen = lambda t: (t["kind"] == "bank" and (t.get("bank_nature") or {}).get("value") in (None, "unknown") and card_uses.is_check_card(t, books["identities"].get(t["id"], {})))
+    books = dict(books, transactions=[dict(t, bank_nature=dict(value="debit_card" if t["direction"] == "payment" else "card_refund", origin="automatic")) if seen(t) else t for t in books["transactions"]])
     rows = [t for t in books["transactions"] if t.get("currency", "KRW") == "KRW"]
     if not rows or not (books["card_uses"] or any(t["kind"] == "bank" for t in rows)):
         return books
@@ -226,8 +229,12 @@ def _vat_left(quarters: dict[int, Row], told_tax: Counter[int], refunds: list[Ro
                 found[a] = (None if pa - ta + da - came < 10 else pa - came, ids)
             elif pa and ta - pa >= max(10, ca + 1):
                 found[a] = (pa, [])
-            elif pa - ta >= 10 and ta > 0 and tb:  # Paid ahead for the half-year; by itself it makes no refund.
-                found[b] = (min(pa - ta, tb - db) if tb > db else pa - ta if tb < 0 else 0, [])
+            elif pa and pa >= ta:  # It covers the bills, so card tax is still to be taken off, and the rest is paid ahead.
+                ahead = pa - ta + da
+                if da:
+                    found[a] = (ta - da, [])
+                if ahead >= 10 and tb:  # By itself it makes no refund.
+                    found[b] = (min(ahead, tb - db) if tb > db else ahead if tb < 0 else 0, [])
             continue
         gap = ta + tb - pa - pb + came
         if came:
@@ -466,7 +473,7 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, tuple[int | None,
             totals["opening_refund"] += f["amount"]
     totals["loss"] = max(0, totals["loss_carryforward"])
     free = [dict(b, left=b["gross"] - fees.get(b["id"], b.get("bank_fee", 0)) - used[b["id"]]) for b in known if b["kind"] == "bank" and b["direction"] == "payment"
-            and b["id"] not in linked and b["id"] not in {f.get("link") for f in facts if f["type"] in owner_facts.DIRECTIONS} and identities.get(b["id"], {}).get("transfer") != "체크카드"
+            and b["id"] not in linked and b["id"] not in {f.get("link") for f in facts if f["type"] in owner_facts.DIRECTIONS} and not card_uses.is_check_card(b, identities.get(b["id"], {}))
             and (b.get("bank_nature") or {}).get("value") in (None, "unknown", "invoice_settlement", "wage", "social_insurance", "withholding_tax", "insurance", "utilities_rent")]
     paid_told = owner_facts.paid_already(facts, billed, free, identities)
     told_open: dict[str, list[tuple[str, int, list[str]]]] = {"sale": [], "purchase": []}  # Told, neither invoiced nor paid; with its tax.
@@ -544,7 +551,7 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, tuple[int | None,
     card_banks = []
     for b in history:
         who, value = identities.get(b["id"], {}), (b.get("bank_nature") or {}).get("value")
-        by_card = who.get("transfer") == "체크카드" and b["direction"] == "payment"
+        by_card = b["direction"] == "payment" and card_uses.is_check_card(b, who)
         if b["kind"] != "bank" or b["event_date"] < cards_from or value not in CARDS and not by_card:
             continue
         # A person's allocation, or a use that is not a card's, counts the money elsewhere.
@@ -723,7 +730,8 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, tuple[int | None,
     for a, b in ((0, 1), (2, 3)):
         pair = [quarters[a], quarters[b]]
         for i, q in ((a, pair[0]), (b, pair[1])):
-            if q.get("got") is not None and any(x["paid"] for x in pair) and cards_until < _quarter_end(year, i).isoformat():
+            if (q.get("got") is not None and (pair[1]["paid"] or i == a and q["paid"]) and q["output"] - q["input"] - q["card_input"] - q["got"] >= 10
+                    and cards_until < _quarter_end(year, i).isoformat()):
                 partly.append((_quarter_end(year, i).isoformat(), f"{i + 1}분기 부가세는 계산보다 적게 냈습니다. 카드 기록이 분기 끝까지 없어, 남은 금액은 카드로 공제받은 세금일 수 있습니다."))
         filed = [q for q in (pair if pair[1]["paid"] else pair[:1]) if q["settled"]]
         if not any(q["paid"] for q in filed) or any(q.get("refunded") for q in pair):

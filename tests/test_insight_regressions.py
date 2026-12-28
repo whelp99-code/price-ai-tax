@@ -2120,7 +2120,9 @@ def vat_of(first: int, second: int, *money: tuple[str, int], cards: int = 0, hal
     (100_000, -300_000, [("2026-08-20", -200_000)], 0, [0, 0]), (-300_000, 100_000, [("2026-05-20", -300_000), ("2026-07-25", 100_000)], 0, [0, 0]),
     (100_000, -30_000, [("2026-04-25", 120_000)], 0, [0, -50_000]), (100_000, -30_000, [("2026-04-25", 120_000), ("2026-08-20", -50_000)], 0, [0, 0]),
     (100_000, 0, [("2026-04-25", 100_000), ("2026-08-20", -57_000)], 0, [0, 0]), (0, 200_000, [("2026-07-25", 1_000_000), ("2026-08-20", -57_000)], 0, [0, 0]),
-    (0, 300_000, [("2026-04-25", 600_000), ("2026-08-20", -300_000)], 0, [0, 0])])
+    (0, 300_000, [("2026-04-25", 600_000), ("2026-08-20", -300_000)], 0, [0, 0]),
+    (0, 300_000, [("2026-04-25", 200_000)], 0, [0, 100_000]), (-100_000, 300_000, [("2026-04-25", 200_000)], 0, [0, 0]), (0, 300_000, [("2026-04-25", 600_000)], 0, [0, 0]),
+    (1_000_000, 1_000_000, [("2026-04-25", 1_000_000)], 100_000, [0, 900_000]), (1_000_000, 1_000_000, [("2026-04-25", 1_200_000)], 100_000, [0, 700_000])])
 def test_a_half_year_is_settled_as_one(first: int, second: int, money: list, cards: int, left: list) -> None:
     assert vat_of(first, second, *money, cards=cards) == left
 
@@ -2190,3 +2192,47 @@ def test_a_quarter_cites_the_bills_of_its_half_year_once_money_moved() -> None:
     known = books(row("a", "sale", 10_000, "2026-02-01", tax=1000), row("b", "sale", 20_000, "2026-05-01", tax=2000), row("v", "payment", 2600, "2026-07-25", "세무서", "vat"))
     page = insight_routes.money(known, DAY)["vat"]
     assert page["due"] == 400 and set(page["ids"]) == {"a", "b", "v"}
+
+
+@pytest.mark.parametrize("printed", [dict(transfer="체크카드"), dict(transfer="체크"), dict(names=["가상결제", "체크카드"])])
+def test_a_check_card_nobody_answered_for_yet_is_still_one(printed: dict) -> None:
+    sale = row("s", "sale", 10_000_000, "2026-03-01", "가상고객", tax=1_000_000)
+    slip = dict(card("u", "2026-03-05", 110_000), supplyAmount=100_000, taxAmount=10_000, memberStoreName="가상결제", deductionStatus="DEDUCTIBLE")
+    figures = []
+    for use in ("", "unknown", "debit_card"):
+        result = provisional.statement(provisional.with_cards(books(sale, row("d", "payment", 110_000, "2026-03-05", "가상결제", use), cards=[slip], who=dict(d=printed))), *YEAR)
+        figures.append((result["profit"], result["vat"]["due"], result["corporate_tax"]["total"], result["balance_check"]["difference"]))
+    assert figures == [(9_900_000, 990_000, 990_000, 0)] * 3
+
+
+def test_an_unanswered_check_card_pays_no_part_of_a_larger_invoice() -> None:
+    known = provisional.with_cards(books(row("i", "purchase", 20_000, "2026-03-02", "가상문구", tax=2000), row("d", "payment", 11_000, "2026-03-05", "가상문구"), who=dict(d=dict(transfer="체크카드"))))
+    assert insight_routes.money(known, DAY)["payable"]["total"] == 22_000
+
+
+def test_a_check_card_refund_is_known_by_what_the_bank_printed() -> None:
+    who = {k: dict(names=["가상문구"], transfer="체크카드") for k in "de"}
+    slips = [("u", "2026-03-03", {}), ("r", "2026-03-05", dict(supplyAmount=-10_000, taxAmount=-1000, totalAmount=-11_000))]
+    moves = [row("d", "payment", 11_000, "2026-03-03", "가상문구"), row("e", "receipt", 11_000, "2026-03-05", "가상문구")]
+    assert one_shop(*moves, slips=slips, bills=(), who=who)[0] == 0
+    assert one_shop(*moves, slips=slips, who=who)[:2] == one_shop(*moves, slips=[], who=who)[:2] == (-10_000, 11_000)
+    found = lambda text, transfer="체크카드": labels.propose([], [dict(moves[1], counterparty=text, bank_type=transfer)], [])[0]
+    assert (found("가상문구")["value"], found("가상문구")["decision"]) == ("card_refund", "decided")
+    assert found("체크카드 캐시백")["decision"] == found("가상문구", "대체")["decision"] == "ask"
+
+
+@pytest.mark.parametrize("use", ["", "invoice_settlement"])
+@pytest.mark.parametrize("parts", [(50_000, 60_000), (50_500, 60_500), (30_000, 20_000, 60_000)])
+def test_a_deposit_and_the_rest_pay_one_purchase(parts: tuple, use: str) -> None:
+    days = ["2026-03-01", "2026-03-20"] if len(parts) == 2 else ["2026-03-01", "2026-03-05", "2026-03-20"]
+    sent = [row(f"b{n}", "payment", amount, day, "가상상사", use) for n, (amount, day) in enumerate(zip(parts, days))]
+    known = books(row("i", "purchase", 100_000, "2026-03-10", tax=10_000), *sent, who={b["id"]: dict(transfer="타행송금") for b in sent})
+    result, fees = provisional.statement(known, *YEAR), sum(parts) - 110_000
+    assert (result["profit"], insight_routes.money(known, DAY)["payable"]["total"], result["balance_check"]["difference"], result["open_questions"]) == (-100_000 - fees, 0, 0, [])
+
+
+def test_a_deposit_lowers_what_is_owed_before_the_rest_is_sent() -> None:
+    known = lambda use: books(row("i", "purchase", 100_000, "2026-03-10", tax=10_000), row("b", "payment", 50_000, "2026-03-01", "가상상사", use))
+    told, untold = (provisional.statement(known(use), *YEAR)["profit"] for use in ("invoice_settlement", ""))
+    assert (told, insight_routes.money(known("invoice_settlement"), DAY)["payable"]["total"]) == (-100_000, 60_000)
+    assert untold == -150_000  # Nobody said what it was for: asked about, and a cost until then.

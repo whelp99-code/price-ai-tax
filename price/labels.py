@@ -7,6 +7,7 @@ from typing import Literal, NotRequired, TypedDict
 
 from .accounts import EXPENSE_ACCOUNTS
 from .bank_entries import choices, editable_bank, group_key, stated, trade_name
+from .card_uses import is_check_card
 from .casework import normalized_id
 from .clobe_ledger import WIRE_FEE
 from .db import DomainError, now
@@ -88,7 +89,10 @@ def _one(row: Row, prior: list[Row], bills: list[Row]) -> Proposal:
         result.update(value="invoice_settlement", decision="decided", reason="직접 연결한 계산서가 있어요.")
         return result
 
-    card = payment and (bank in ("DEBIT_CARD", "체크") or re.search("체크카드|체크승인|직불카드", text))
+    card = is_check_card(row, {})
+    if card and not payment:
+        result.update(value="card_refund", decision="decided", reason="체크카드로 산 것을 취소해 돌아온 돈이에요.")
+        return result
     if card:
         result["value"] = "debit_card"
     owner = row.get("related_party") or re.search("대표|가수금|가지급금", text)
@@ -180,7 +184,7 @@ def enrich(rows: list[Row], invoices: list[Row], identities: dict[str, dict], ca
         bills[bill["direction"], key].append(bill)
     printed = lambda t: identities.get(t["id"], {}).get("names", [])
     shown = [dict(t, counterparty=(printed(t) or [t["counterparty"]])[0], kind="bank", bank_nature={"value": "debit_card"})
-             for t in rows if identities.get(t["id"], {}).get("transfer") == "체크카드"]
+             for t in rows if t["direction"] == "payment" and is_check_card(t, identities.get(t["id"], {}))]
     until = date.fromisoformat(max((t["event_date"] for t in rows), default="1970-01-01"))
     by_row, by_shop = industries(card_uses, debit_links(card_uses, shown, until))
     done = []

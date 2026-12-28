@@ -82,12 +82,17 @@ def _settle(lines: list[Row], money: list[Row]) -> None:
                 for line in several:
                     _pay(line, cash, line["open"], "combined")
                 break
-    # A purchase paid in parts before its invoice: only debits that add up to it exactly, for others may be costs of their own.
+    # A purchase paid in parts, the first before its invoice: debits that add up to it exactly, all with or all without a bank fee.
     for line in lines:
         if line["side"] == "purchase" and line["open"] > 0 and line["date"] and not line.get("refund"):
-            early = [c for c in money if 0 < c["left"] < line["open"] and c["event_date"] < line["date"] and _near([line], c)]
-            sets = [some for size in range(2, len(early) + 1) for some in combinations(early, size) if sum(c["left"] for c in some) == line["open"]] if len(early) <= SEARCH else []
-            for cash in sets[0] if len(sets) == 1 else ():
+            parts = [c for c in money if c["direction"] == "payment" and 0 < c["left"] < line["open"] + MOST_FEE and _near([line], c)
+                     and (date.fromisoformat(c["event_date"]) - date.fromisoformat(line["date"])).days <= LATE]
+            less = lambda c, fee: next(((a, f) for a, f in _amounts(c) if f == fee), (c["left"], c["fee"]))
+            sets = [(some, fee) for fee in (0, *FEES) for size in range(2, len(parts) + 1) for some in combinations(parts, size)
+                    if any(c["event_date"] < line["date"] for c in some) and sum(less(c, fee)[0] for c in some) == line["open"]
+                    and (not fee or any(less(c, fee)[0] != c["left"] for c in some))] if len(parts) <= SEARCH else []
+            for cash in sets[0][0] if len(sets) == 1 else ():
+                _take(cash, *less(cash, sets[0][1]))
                 _pay(line, cash, cash["left"], "combined")
     charged = next((c["id"] for c in money if c["fee"] > 0), None)
     for cash in money:
@@ -97,8 +102,10 @@ def _settle(lines: list[Row], money: list[Row]) -> None:
         if not cash["fee"] and cash["transfer"] == "타행송금" and cash["direction"] == "payment" and charged and cash["left"] > FEES[0]:
             _take(cash, cash["left"] - FEES[0], FEES[0])
             cash["via"] = [charged, *(i["id"] for i in lines if any(p["id"] == charged for p in i["payments"]))]  # What shows this bank's fee.
-        # A customer may pay before the invoice. Our own extra payment may be a cost without one.
-        for line in _near(lines, cash, AHEAD if cash["direction"] == "receipt" else 0):
+        # A customer may pay before the invoice. Our own deposit is a whole transfer of a day when nothing was owed, said to
+        # be for an invoice; what is left of a larger payment was sent by mistake and may come back.
+        deposit = (cash.get("bank_nature") or {}).get("value") == "invoice_settlement" and cash["left"] + cash["fee"] == cash["gross"] and not _near(lines, cash, 0)
+        for line in _near(lines, cash, AHEAD if deposit or cash["direction"] == "receipt" else 0):
             if cash["left"]:
                 _pay(line, cash, min(line["open"], cash["left"]), "oldest")
     # Money sent beyond the invoices explains what the supplier sent back later.

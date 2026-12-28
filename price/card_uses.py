@@ -148,6 +148,15 @@ def one_spelling(uses: list[Purchase]) -> list[Purchase]:
     return [dict(u, cardCompany=first[issuer_name(u["cardCompany"])]) if u.get("cardCompany") else u for u in uses]
 
 
+def is_check_card(t: dict, who: dict) -> bool:
+    """The bank printed a check card on this row: a purchase, or on a receipt its refund. Cash back is neither."""
+    kind = str(who.get("transfer") or t.get("bank_type") or "").strip().upper()
+    printed = re.sub(r"\s", "", "|".join(str(x) for x in (t.get("counterparty"), t.get("memo"), *(who.get("names") or [])) if x))
+    if t["direction"] == "receipt" and re.search("캐시백|적립|이벤트|포인트", printed):
+        return False
+    return kind in ("DEBIT_CARD", "체크", "체크카드") or bool(re.search("체크카드|체크승인|직불카드", printed))
+
+
 def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: dict[str, dict], bills: list[dict]) -> dict[str, dict]:
     """Of the bills no bank money pays, those a card paid: invoice id to the check-card debit or the slip that did.
 
@@ -159,7 +168,7 @@ def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: di
     who = lambda t: identities.get(t["id"], {})
     names = lambda t: {trade_name(n) for n in (who(t).get("party"), t["counterparty"], *(who(t).get("names") or [])) if n and trade_name(n)}
     nature = lambda t: (t.get("bank_nature") or {}).get("value")
-    by_card = lambda t: t["direction"] == "payment" and (nature(t) == "debit_card" or who(t).get("transfer") == "체크카드" and nature(t) in (None, "unknown"))
+    by_card = lambda t: t["direction"] == "payment" and (nature(t) == "debit_card" or is_check_card(t, who(t)) and nature(t) in (None, "unknown"))
     if not bills:
         return {}
     banks = [dict(t, bank_nature=dict(value="debit_card")) if by_card(t) else t for t in transactions if t["kind"] == "bank" and t.get("state") != "CANCELLED"]

@@ -402,11 +402,17 @@ def apply_plan(db: Database, actor: Actor, company: str, plans: Iterable[ClobePl
     created = unchanged = voided = 0
     has_pairs = False
     for plan in plans:
-        for draft, approval in (*plan.drafts, *plan.pairs):
+        for draft, approval, pair in (*((*d, False) for d in plan.drafts), *((*d, True) for d in plan.pairs)):
             if _plain(draft.external_id) in imported:
                 unchanged += 1
                 continue
-            row = svc.create_transaction(actor, company, draft)
+            try:
+                row = svc.create_transaction(actor, company, draft)
+            except DomainError as error:
+                if not pair or error.code not in {"PERIOD_LOCKED", "BEFORE_OPENING_DATE"}:
+                    raise
+                plan.conflicts.append({"id": approval or draft.external_id, "gross": draft.gross, "reason": error.code})
+                continue
             if approval:
                 _link_approval(db, company, approval, str(row["id"]), digest(draft.model_dump(mode="json")))
             created += 1
