@@ -2122,7 +2122,10 @@ def vat_of(first: int, second: int, *money: tuple[str, int], cards: int = 0, hal
     (100_000, 0, [("2026-04-25", 100_000), ("2026-08-20", -57_000)], 0, [0, 0]), (0, 200_000, [("2026-07-25", 1_000_000), ("2026-08-20", -57_000)], 0, [0, 0]),
     (0, 300_000, [("2026-04-25", 600_000), ("2026-08-20", -300_000)], 0, [0, 0]),
     (0, 300_000, [("2026-04-25", 200_000)], 0, [0, 100_000]), (-100_000, 300_000, [("2026-04-25", 200_000)], 0, [0, 0]), (0, 300_000, [("2026-04-25", 600_000)], 0, [0, 0]),
-    (1_000_000, 1_000_000, [("2026-04-25", 1_000_000)], 100_000, [0, 900_000]), (1_000_000, 1_000_000, [("2026-04-25", 1_200_000)], 100_000, [0, 700_000])])
+    (1_000_000, 1_000_000, [("2026-04-25", 1_000_000)], 100_000, [0, 900_000]), (1_000_000, 1_000_000, [("2026-04-25", 1_200_000)], 100_000, [0, 700_000]),
+    (1_000_000, 1_000_000, [("2026-04-25", 950_000)], 100_000, [0, 950_000]), (1_000_000, 1_000_000, [("2026-04-25", 999_000)], 100_000, [0, 901_000]), (50_000, 500_000, [("2026-04-25", 10_000)], 100_000, [0, 440_000]),
+    (1_000_000, 1_000_000, [("2026-04-25", 1_200_000), ("2026-05-20", -50_000)], 0, [0, 800_000]),
+    (-100_000, 300_000, [], 0, [0, 200_000]), (50_000, 500_000, [], 100_000, [0, 450_000]), (-300_000, 100_000, [], 0, [-200_000, 0])])
 def test_a_half_year_is_settled_as_one(first: int, second: int, money: list, cards: int, left: list) -> None:
     assert vat_of(first, second, *money, cards=cards) == left
 
@@ -2236,3 +2239,30 @@ def test_a_deposit_lowers_what_is_owed_before_the_rest_is_sent() -> None:
     told, untold = (provisional.statement(known(use), *YEAR)["profit"] for use in ("invoice_settlement", ""))
     assert (told, insight_routes.money(known("invoice_settlement"), DAY)["payable"]["total"]) == (-100_000, 60_000)
     assert untold == -150_000  # Nobody said what it was for: asked about, and a cost until then.
+
+
+def test_parts_sent_after_an_older_invoice_are_no_deposit_of_the_next() -> None:
+    bills = [row(f"i{n}", "purchase", 110_000, f"2026-0{n}-05", "가상상사") for n in (1, 2)]
+    sent = [row(f"b{n}", "payment", amount, day, "가상상사", "invoice_settlement") for n, (amount, day) in enumerate(((50_000, "2026-01-10"), (60_000, "2026-01-20")))]
+    lines = {i["id"]: i["open"] for p in open_balances([*bills, *sent], [], DAY, [])["payable"]["parties"] for i in p["invoices"]}
+    assert lines == {"i1": 0, "i2": 110_000}
+
+
+def test_a_tax_is_known_by_the_payee_the_bank_printed() -> None:
+    pay = lambda title, shown: labels.propose([], [dict(row("b", "payment", 1_000_000, "2026-07-25", title), merchant_name=shown)], [])[0]
+    assert (pay("세금 납부", "부가가치세")["value"], pay("법인카드", "신한카드")["value"], pay("소모품", "체크카드(가상문구)")["value"]) == ("vat", "card_bill", "debit_card")
+    back = lambda shown: labels.propose([], [dict(row("b", "receipt", 1000, "2026-07-25", "입금"), merchant_name=shown)], [])[0]["value"]
+    assert (back("부가세환급"), back("체크카드 캐쉬백")) == ("tax_refund", "unknown")
+
+
+def test_a_quarter_that_gets_money_back_cites_the_bills_that_lower_it() -> None:
+    known = books(row("a", "purchase", 30_000, "2026-02-01", tax=3000), row("b", "sale", 10_000, "2026-05-01", tax=1000))
+    page = insight_routes.money(known, date(2026, 6, 20))["vat"]
+    assert page["due"] == -2000 and set(page["ids"]) == {"a", "b"}
+
+
+def test_a_deposit_is_found_beside_an_older_invoice_of_another_amount() -> None:
+    bills = [row("old", "purchase", 300_000, "2026-01-05", "가상상사"), row("new", "purchase", 110_000, "2026-03-10", "가상상사")]
+    sent = [row("b0", "payment", 50_000, "2026-03-01", "가상상사", "invoice_settlement"), row("b1", "payment", 60_000, "2026-03-20", "가상상사", "invoice_settlement")]
+    lines = {i["id"]: i["open"] for p in open_balances([*bills, *sent], [], DAY, [])["payable"]["parties"] for i in p["invoices"]}
+    assert lines == {"old": 300_000, "new": 0}

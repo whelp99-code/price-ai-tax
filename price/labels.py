@@ -70,7 +70,7 @@ _PAYMENTS = {
     "bank_fee": r"이체수수료|송금수수료",
 }
 _RECEIPTS = {"interest_income": r"예금이자|결산이자|이자입금|이자수익|^이자$",
-             "tax_refund": r"세금환급|국세환급|세무서"}
+             "tax_refund": r"세금환급|국세환급|부가(?:가치)?세.*환급|국세청|세무서"}
 
 
 def _one(row: Row, prior: list[Row], bills: list[Row]) -> Proposal:
@@ -89,7 +89,8 @@ def _one(row: Row, prior: list[Row], bills: list[Row]) -> Proposal:
         result.update(value="invoice_settlement", decision="decided", reason="직접 연결한 계산서가 있어요.")
         return result
 
-    card = is_check_card(row, {})
+    shown = trade_name(row.get("merchant_name"))  # The payee as the bank printed it; the ledger may title the row otherwise.
+    card = is_check_card(row, dict(names=[shown]))
     if card and not payment:
         result.update(value="card_refund", decision="decided", reason="체크카드로 산 것을 취소해 돌아온 돈이에요.")
         return result
@@ -106,7 +107,7 @@ def _one(row: Row, prior: list[Row], bills: list[Row]) -> Proposal:
         return result
     rules = _PAYMENTS if payment else _RECEIPTS
     signals = [code for code, pattern in rules.items()
-               if bank == code.upper() or any(re.search(pattern, s) for s in (bank, printed, party))]
+               if bank == code.upper() or any(re.search(pattern, s) for s in (bank, printed, party, shown))]
     if "other_tax" in signals and ("vat" in signals or "withholding_tax" in signals):
         signals.remove("other_tax")
     if "bank_fee" in signals and row["gross"] > FEE_LIMIT:

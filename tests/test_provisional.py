@@ -96,9 +96,10 @@ def test_paid_quarter_is_closed_to_card_input() -> None:
     result = annual(invoice("매출", 100000, 10000), bank("납부", 9500, "vat", event_date="2026-04-27"),
                     card_uses=[card("사용", "DEDUCTIBLE", "2026-02-01")])
     q = result["vat"]["quarters"][0]
-    assert (q["paid"], q["due"], q["card_input"], q["settled_less"], q["due_on"]) == (9500, 0, 0, 500, "2026-04-27")
+    # Half of the card tax explains the gap. The other half is still to be taken off in July, so all of it is no cost.
+    assert (q["paid"], q["due"], q["card_input"], q["settled_less"], q["due_on"]) == (9500, 0, 1000, 0, "2026-04-27")
     assert result["vat"]["due"] == 0
-    assert result["profit"] == 100000 - 11000 + 500 and result["balance_check"]["difference"] == 0
+    assert result["profit"] == 100000 - 10000 and result["balance_check"]["difference"] == 0
     # A gap larger than all card tax is not card tax.
     odd = annual(invoice("매출", 100000, 10000), bank("납부", 8000, "vat", event_date="2026-04-27"),
                  card_uses=[card("사용", "DEDUCTIBLE", "2026-02-01")])

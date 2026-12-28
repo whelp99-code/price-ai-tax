@@ -52,7 +52,8 @@ def groups(service, c, company):
         hint = suggestion(pending[0], history)
         options = labels(pending[0]['direction'])
         if automatic_value and automatic_value not in options.values():  # A tax found by itself: the owner may confirm it.
-            options = {choices(pending[0]['direction'])[automatic_value]: automatic_value} | options
+            named = {key: label for key, label in choices(pending[0]['direction']).items() if key not in options.values()}
+            options = {named[automatic_value]: automatic_value} | {label: key for key, label in named.items()} | options
         if not hint['mixed']:
             hint = suggestion(pending[0], [t for t in history if t.get('bank_nature', {}).get('origin') == 'owner'])
         selected = next((label for label, key in options.items() if key == hint['value']), None)

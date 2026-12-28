@@ -217,7 +217,7 @@ def _vat_left(quarters: dict[int, Row], told_tax: Counter[int], refunds: list[Ro
     for a, b in ((0, 1), (2, 3)):
         (ta, ca, da, pa), (tb, cb, db, pb) = ((q["output"] - q["input"], q["card_tax"] + told_tax[i], q["card_credit"], q["paid"]) for i, q in ((a, quarters[a]), (b, quarters[b])))
         middle, end, until = (_quarter_end(year, i).isoformat() for i in (a, b, b + 2))
-        early = take(middle, end, pa - ta + da, ca - da)
+        early = take(middle, end, da - ta, ca - da)  # Before the half-year is filed only a quarter of more purchases is refunded.
         came = sum(r["gross"] for r in early)
         filed = pb > 0
         pb = min(pb, max(0, ta + tb - pa + came))  # The final payment is what the return says: more than the bills is no claim.
@@ -229,12 +229,14 @@ def _vat_left(quarters: dict[int, Row], told_tax: Counter[int], refunds: list[Ro
                 found[a] = (None if pa - ta + da - came < 10 else pa - came, ids)
             elif pa and ta - pa >= max(10, ca + 1):
                 found[a] = (pa, [])
-            elif pa and pa >= ta:  # It covers the bills, so card tax is still to be taken off, and the rest is paid ahead.
-                ahead = pa - ta + da
+            elif pa and (ahead := pa - ta + da) >= 10:  # Card tax not taken off yet and money beyond the bills go to the second quarter.
                 if da:
                     found[a] = (ta - da, [])
-                if ahead >= 10 and tb:  # By itself it makes no refund.
+                if tb:  # By itself it makes no refund.
                     found[b] = (min(ahead, tb - db) if tb > db else ahead if tb < 0 else 0, [])
+            elif not pa and ta < da and tb > db:  # What the first quarter gets back is taken off what the second owes.
+                back = min(da - ta, tb - db)
+                found[a], found[b] = (-back, []), (back, [])
             continue
         gap = ta + tb - pa - pb + came
         if came:
@@ -744,9 +746,9 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, tuple[int | None,
             if taken:
                 halves.append(dict(start=f"{year}-{3 * a + 1:02}-01", end=_quarter_end(year, b).isoformat(), amount=taken,
                                    ids=[*(x for q in filed for x in q["payment_ids"]), *(x for q in filed for x in q["ids"])]))
-    for a, b in ((0, 1), (2, 3)):  # What one quarter owes depends on the bills of both once money moved for the half-year.
+    for a, b in ((0, 1), (2, 3)):  # What one quarter owes depends on the bills of both once money moved for the half-year, or if the first gets some back.
         pair = [quarters[a], quarters[b]]
-        if any(q["closed_by"] or q.get("got") is not None for q in pair):
+        if any(q["closed_by"] or q.get("got") is not None for q in pair) or pair[0]["output"] - pair[0]["input"] < pair[0]["card_credit"]:
             shared = list(dict.fromkeys(x for q in pair for x in (*q["ids"], *q["closed_by"])))
             closing = list(dict.fromkeys(x for q in pair for x in q["closed_by"]))
             for q in pair:

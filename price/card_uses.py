@@ -152,9 +152,9 @@ def is_check_card(t: dict, who: dict) -> bool:
     """The bank printed a check card on this row: a purchase, or on a receipt its refund. Cash back is neither."""
     kind = str(who.get("transfer") or t.get("bank_type") or "").strip().upper()
     printed = re.sub(r"\s", "", "|".join(str(x) for x in (t.get("counterparty"), t.get("memo"), *(who.get("names") or [])) if x))
-    if t["direction"] == "receipt" and re.search("캐시백|적립|이벤트|포인트", printed):
+    if t["direction"] == "receipt" and re.search("캐[시쉬]백|적립|포인트|이벤트(?:당첨|지급|혜택)", printed):
         return False
-    return kind in ("DEBIT_CARD", "체크", "체크카드") or bool(re.search("체크카드|체크승인|직불카드", printed))
+    return kind == "DEBIT_CARD" or kind.startswith("체크") or bool(re.search("체크카드|체크승인|직불카드", printed))
 
 
 def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: dict[str, dict], bills: list[dict]) -> dict[str, dict]:

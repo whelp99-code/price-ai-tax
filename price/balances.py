@@ -4,6 +4,7 @@ A party's balance is its invoices less the money that moved, whichever invoice t
 money paid. The pairing below only explains the total, and says how sure it is.
 """
 from datetime import date, timedelta
+from functools import lru_cache
 from itertools import combinations
 
 from .parties import Directory
@@ -66,6 +67,22 @@ def _near(lines: list[Row], cash: Row, ahead: int = AHEAD) -> list[Row]:
     return [i for i in lines if i["open"] > 0 and (i["date"] or "") <= until and not i.get("refund")]
 
 
+@lru_cache(maxsize=1 << 14)
+def _parts(amounts: tuple[int, ...], early: int, target: int) -> list[tuple[int, ...]]:
+    """Up to two choices of two or more amounts that add up to the target, the first of them among the early ones."""
+    rest = [sum(amounts[n:]) for n in range(len(amounts) + 1)]
+    found: list[tuple[int, ...]] = []
+
+    def walk(n: int, left: int, some: tuple[int, ...]) -> None:
+        if not left:
+            found.extend([some] * (len(some) > 1))
+        elif 0 < left <= rest[n] and len(found) < 2 and (some or n < early):
+            walk(n + 1, left - amounts[n], (*some, n))
+            walk(n + 1, left, some)
+    walk(0, target, ())
+    return found[:2]
+
+
 def _settle(lines: list[Row], money: list[Row]) -> None:
     for cash in money:
         for amount, fee in _amounts(cash, unusual=True):
@@ -85,15 +102,19 @@ def _settle(lines: list[Row], money: list[Row]) -> None:
     # A purchase paid in parts, the first before its invoice: debits that add up to it exactly, all with or all without a bank fee.
     for line in lines:
         if line["side"] == "purchase" and line["open"] > 0 and line["date"] and not line.get("refund"):
-            parts = [c for c in money if c["direction"] == "payment" and 0 < c["left"] < line["open"] + MOST_FEE and _near([line], c)
-                     and (date.fromisoformat(c["event_date"]) - date.fromisoformat(line["date"])).days <= LATE]
-            less = lambda c, fee: next(((a, f) for a, f in _amounts(c) if f == fee), (c["left"], c["fee"]))
-            sets = [(some, fee) for fee in (0, *FEES) for size in range(2, len(parts) + 1) for some in combinations(parts, size)
-                    if any(c["event_date"] < line["date"] for c in some) and sum(less(c, fee)[0] for c in some) == line["open"]
-                    and (not fee or any(less(c, fee)[0] != c["left"] for c in some))] if len(parts) <= SEARCH else []
-            for cash in sets[0][0] if len(sets) == 1 else ():
-                _take(cash, *less(cash, sets[0][1]))
-                _pay(line, cash, cash["left"], "combined")
+            fits = lambda c: c["direction"] == "payment" and 0 < c["left"] < line["open"] + MOST_FEE
+            # Money sent while an older invoice of the same amount was open is for that one.
+            older = [i["date"] or "" for i in lines if i is not line and i["open"] == line["open"] and not i.get("refund")]
+            early = [c for c in money if fits(c) and c["event_date"] < line["date"] and _near([line], c) and not any(day <= c["event_date"] for day in older)]
+            parts = [*early, *(c for c in money if fits(c) and 0 <= (date.fromisoformat(c["event_date"]) - date.fromisoformat(line["date"])).days <= LATE)] if early else []
+            sets = []
+            for fee in (0, *FEES) if len(parts) <= SEARCH else ():
+                due = [next((x for x in _amounts(c) if x[1] == fee), (c["left"], c["fee"])) for c in parts]
+                sets += [[(parts[n], *due[n]) for n in some] for some in _parts(tuple(a for a, _ in due), len(early), line["open"])
+                         if not fee or any(due[n][0] != parts[n]["left"] for n in some)]
+            for cash, amount, charge in sets[0] if len(sets) == 1 else ():
+                _take(cash, amount, charge)
+                _pay(line, cash, amount, "combined")
     charged = next((c["id"] for c in money if c["fee"] > 0), None)
     for cash in money:
         if not cash["left"]:
