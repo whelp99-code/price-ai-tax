@@ -152,7 +152,8 @@ def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: di
     """Purchase invoices that a card paid: invoice id to the check-card debit or the slip that did.
 
     The shop must be the one that issued the invoice and the amount the same. The nearest day goes first. An invoice may
-    be issued until the tenth of the next month, so up to 45 days apart still pair, unless a transfer paid it. Each pays one.
+    be issued until the tenth of the next month, so up to 45 days apart still pair. An invoice that a transfer paid is left
+    to the transfer. Each pays one.
     """
     near = lambda a, b: abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
     who = lambda t: identities.get(t["id"], {})
@@ -162,16 +163,19 @@ def paid_invoices(uses: list[Purchase], transactions: list[dict], identities: di
     slips = [dict(id=u["id"], date=u["usedDate"], gross=u["totalAmount"], number=u.get("memberStoreRegNumber"), names={trade_name(u.get("memberStoreName") or "")} - {""})
              for u in uses if not is_cash(u) and u["totalAmount"] > 0]
     debits = [dict(id=t["id"], date=t["event_date"], gross=t["gross"], number=None, names=names(t)) for t in paid if by_card(t)]
-    sent = [(t["event_date"], t["gross"] - t.get("bank_fee", 0), names(t)) for t in paid if not by_card(t)]
+    sent = [(t["event_date"], t["gross"] - t.get("bank_fee", 0), names(t)) for t in paid if not by_card(t) and (t.get("bank_nature") or {}).get("value") in (None, "unknown", "invoice_settlement")]
     bills = sorted((t for t in transactions if t["kind"] == "invoice" and t["direction"] == "purchase" and t["gross"] > 0 and t.get("state") != "CANCELLED"), key=lambda t: (t["event_date"], t["id"]))
-    wired = {t["id"] for t in bills if any(gross - t["gross"] in (0, 500) and near(day, t["event_date"]) <= 45 and names(t) & called for day, gross, called in sent)}
+    wired: set[str] = set()  # Each transfer explains one invoice, the nearest; only the others can have been paid by card.
+    for day, gross, called in sorted(sent, key=lambda s: s[:2]):
+        if own := [t for t in bills if t["id"] not in wired and gross - t["gross"] in (0, 500) and near(day, t["event_date"]) <= 45 and names(t) & called]:
+            wired.add(min(own, key=lambda t: (near(day, t["event_date"]), t["event_date"], t["id"]))["id"])
     found: dict[str, dict] = {}
     for ways in (debits, slips):  # A debit is the money itself; its slip only tells the same again.
         spent: set[str] = set()
         done: set[str] = set()
         for reach in (7, 45):
             for t in bills:
-                if t["id"] in done or reach > 7 and t["id"] in wired:
+                if t["id"] in done or t["id"] in wired:
                     continue
                 number = who(t).get("party_id")
                 fits = [w for w in ways if w["id"] not in spent and w["gross"] == t["gross"] and near(w["date"], t["event_date"]) <= reach

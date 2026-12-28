@@ -2022,9 +2022,10 @@ def test_a_monthly_fee_is_never_paid_by_an_old_transfer_nor_counted_again() -> N
         assert any(q["amount"] == 5000 for q in result["open_questions"])
 
 
-def test_a_transfer_keeps_its_invoice_from_a_later_card() -> None:
+@pytest.mark.parametrize("day", ["2026-03-05", "2026-03-09", "2026-03-25"])
+def test_a_transfer_keeps_its_invoice_from_a_card(day: str) -> None:
     bill, wire = row("i", "purchase", 10_000, "2026-03-02", "가상문구", tax=1000), row("w", "payment", 11_000, "2026-03-05", "가상문구", "invoice_settlement")
-    known = provisional.with_cards(books(bill, wire, cards=[dict(card("u", "2026-03-25", 11_000), **SLIP)], who={"i": dict(party="가상문구", party_id="1")}))
+    known = provisional.with_cards(books(bill, wire, cards=[dict(card("u", day, 11_000), **SLIP)], who={"i": dict(party="가상문구", party_id="1")}))
     result = provisional.statement(known, *YEAR)
     assert (result["profit"], insight_routes.money(known, DAY)["payable"]["total"], result["open_questions"]) == (-20_000, 0, [])
 
@@ -2066,3 +2067,33 @@ def test_stray_invoices_before_the_opening_bring_no_vat_back() -> None:
     known = books(row("p", "purchase", 100_000, "2025-11-04", "가상공급", tax=10_000), row("s", "sale", 100_000, "2026-08-10", "가상고객", tax=10_000), facts=[CASH])
     page = insight_routes.money(known, DAY)["vat"]
     assert (page["due"], page["later"]) == (10_000, []) and CASH["date"] > "2025-12-31"
+
+
+def test_a_transfer_and_a_card_pay_one_invoice_each() -> None:
+    bills = [row("i", "purchase", 10_000, "2026-03-02", "가상문구", tax=1000), row("j", "purchase", 10_000, "2026-04-02", "가상문구", tax=1000)]
+    known = provisional.with_cards(books(*bills, row("w", "payment", 11_000, "2026-03-04", "가상문구", "invoice_settlement"), cards=[dict(card("u", "2026-04-03", 11_000), **SLIP)],
+                                         who={k: dict(party="가상문구", party_id="1") for k in "ij"}))
+    result = provisional.statement(known, *YEAR)
+    assert (result["profit"], insight_routes.money(known, DAY)["payable"]["total"], result["open_questions"]) == (-20_000, 0, [])
+
+
+@pytest.mark.parametrize("paid,left", [(1, 99_999), (50_000, 50_000), (99_900, 100), (99_995, 0), (100_000, 0), (120_000, 0)])
+def test_a_small_vat_payment_leaves_the_rest(paid: int, left: int) -> None:
+    known = books(row("s", "sale", 1_000_000, "2026-03-01", tax=100_000), row("v", "payment", paid, "2026-04-25", "세무서", "vat"))
+    result = provisional.statement(known, *YEAR)
+    assert insight_routes.money(known, DAY)["vat"]["due"] == answer("1분기 부가세 얼마야?", known, DAY)["figures"][0]["amount"] == left
+    assert (result["profit"], result["balance_check"]["difference"]) == (1_000_000, 0)
+
+
+@pytest.mark.parametrize("paid,left", [(2000, [1000, 0]), (3000, [0, 0]), (2600, [400, 0]), (500, [1000, 1500]), (1, [1000, 1999])])
+def test_a_payment_closes_the_first_quarter_only_if_it_covers_both(paid: int, left: list) -> None:
+    known = books(row("a", "sale", 10_000, "2026-02-01", tax=1000), row("b", "sale", 20_000, "2026-05-01", tax=2000), row("v", "payment", paid, "2026-07-25", "세무서", "vat"))
+    result = provisional.statement(known, *YEAR)
+    assert [q["due"] for q in result["vat"]["quarters"][:2]] == left and result["balance_check"]["difference"] == 0
+
+
+def test_card_tax_explains_a_half_year_paid_at_once() -> None:
+    uses = [card("u", "2026-02-10", 2200) | dict(supplyAmount=2000, taxAmount=200, deductionStatus="DEDUCTIBLE")]
+    rows = [row("a", "sale", 10_000, "2026-02-01", tax=1000), row("b", "sale", 20_000, "2026-05-01", tax=2000)]
+    due = lambda paid: [q["due"] for q in provisional.statement(books(*rows, row("v", "payment", paid, "2026-07-25", "세무서", "vat"), cards=uses), *YEAR)["vat"]["quarters"][:2]]
+    assert (due(2800), due(2000), due(2700)) == ([0, 0], [800, 0], [100, 0])
