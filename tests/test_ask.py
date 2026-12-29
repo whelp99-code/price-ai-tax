@@ -310,3 +310,27 @@ def test_tax_beside_another_question_is_not_a_sum_of_taxes(taxed: Row) -> None:
     assert answer("세금과 급여를 내도 돈이 모자라지 않아?", taxed, TODAY)["intent"] == "shortfall"
     assert answer("세금계산서 얼마 끊었어?", taxed, TODAY)["intent"] == "sales"
     assert answer("올해 앞집 세금 얼마나 냈대?", taxed, TODAY)["status"] == "refused"
+
+
+@pytest.mark.parametrize("question", ["남은 세금 얼마야?", "세금 얼마 남았어?", "안 낸 세금 얼마야?"])
+def test_what_is_left_of_the_tax_is_not_the_balance(taxed: Row, question: str) -> None:
+    assert answer(question, taxed, TODAY)["figures"][0] == answer("앞으로 낼 세금 얼마야?", taxed, TODAY)["figures"][0]
+    assert answer("세금 내고 나면 통장에 얼마 남아?", taxed, TODAY)["intent"] != "taxes"
+
+
+def test_tax_paid_and_ahead_asked_together_are_both_told(taxed: Row) -> None:
+    said = {f["label"]: f["amount"] for f in answer("올해 낸 세금과 앞으로 낼 세금 얼마야?", taxed, TODAY)["figures"]}
+    assert said["낸 세금"] == 1230 and said["앞으로 낼 세금"] == answer("앞으로 낼 세금 얼마야?", taxed, TODAY)["figures"][0]["amount"]
+
+
+@pytest.mark.parametrize("day", [date(2027, 4, 30), date(2027, 5, 1), date(2027, 8, 1)])
+def test_corporate_tax_long_overdue_is_still_to_pay(books: Row, day: date) -> None:
+    said = answer("앞으로 낼 세금 얼마야?", books, day)["text"]
+    assert "(2027-03-31까지)" in said and "(2027-04-30까지)" in said
+    opened = dict(books, facts=[dict(id="o", state="ACTIVE", type="opening_balance", balance_type="cash", party="보통예금", date="2027-01-01", amount=1, supply=1)])
+    assert "2027-03-31" not in answer("앞으로 낼 세금 얼마야?", opened, day)["text"]  # Stray invoices of a year the books do not hold.
+
+
+@pytest.mark.parametrize("question,intent", [("미리 낸 세금 말고 예상 법인세 얼마야?", "corporate_tax"), ("기존에 낸 돈을 감안해 예상 법인세 알려줘", "corporate_tax"), ("올해 낸 법인세와 앞으로 낼 법인세 얼마야?", "taxes")])
+def test_the_expected_corporate_tax_stays_a_question_of_its_own(taxed: Row, question: str, intent: str) -> None:
+    assert answer(question, taxed, TODAY)["intent"] == intent

@@ -89,3 +89,16 @@ def test_a_new_year_without_rates_keeps_the_tax_of_the_year_before(client: TestC
     monkeypatch.setattr("price.insight_routes.today", lambda: date(2027, 1, 5))
     dues = [d["due"] for r in client.get(path).json()["taxes"]["rows"] if r["name"] in ("법인세", "법인지방소득세") for d in r["dues"]]
     assert old > 0 and sum(d for d in dues if d is not None) == old and None in dues
+
+
+def test_books_with_the_bank_alone_do_not_know_what_is_still_to_pay(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("price.insight_routes.today", lambda: date(2026, 9, 20))
+    tax = w.tx(kind="bank", direction="payment", counterparty="국고", event_date="2026-07-25", net=300, tax=0, gross=300)
+    w.svc.record_bank_nature(w.preparer, w.company, tax["id"], NatureAnswer(expected_revision=tax["revision"], value="vat"))
+    with TestClient(create_app(w.db.path)) as web:
+        login(web, w.owner.username)
+        base = f"/api/companies/{w.company}/owner"
+        taxes = web.get(base + "/money").json()["taxes"]
+        assert (taxes["paid"], taxes["due"], [d["due"] for r in taxes["rows"] for d in r["dues"]]) == (300, None, [None, None, None])
+        assert web.post(base + "/ask", json={"question": "앞으로 낼 세금 얼마야?"}).json()["figures"] == []
+        assert [f["amount"] for f in web.post(base + "/ask", json={"question": "올해 세금 얼마야?"}).json()["figures"]] == [300]
