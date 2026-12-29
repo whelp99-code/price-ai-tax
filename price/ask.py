@@ -60,10 +60,9 @@ _OTHER_TAX = re.compile("재산세|자동차세|주민세|면허세|등록세|�
 _PAID_TO = {"법인세": re.compile("국고|국세|세무서"), "법인지방소득세": re.compile(r"지방세|위택스|이택스|[가-힣]{2,}(?:시|군|구)(?:청|$|[\s(_])")}
 
 
-def _by_place(said: str, label: str, day: str, due: str) -> bool:
-    """A tax without its name is this one by who got it and when: around its day, in parts up to two months later."""
-    return (not _OTHER_TAX.search(said) and bool(_PAID_TO[label].search(said))
-            and (date.fromisoformat(due) - timedelta(45)).isoformat() <= day <= (date.fromisoformat(due) + timedelta(62)).isoformat())
+def _by_place(said: str) -> str | None:
+    """The corporate tax that whoever got a payment collects, so that one payment is never taken for both."""
+    return None if _OTHER_TAX.search(said) else next((label for label, payee in _PAID_TO.items() if payee.search(said)), None)
 
 
 def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tuple[int, list[str]]:
@@ -82,8 +81,10 @@ def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tup
         named = _names_tax(said, label, value)
         by_size = (value in ("other_tax", "corporate_tax") and abs(t["gross"] - t.get("bank_fee", 0) - amount) * 10 <= amount and not any(_names_tax(said, k, value) for k in ("법인세", "법인지방소득세"))
                    and (date.fromisoformat(due) - date.fromisoformat(t["event_date"])).days <= 45)
-        by_place = value in ("other_tax", "corporate_tax") and not any(_names_tax(said, k, value) for k in _PAID_TO) and _by_place(said, label, t["event_date"], due)
-        if named or by_place or by_size and not interim:
+        unnamed, place = value in ("other_tax", "corporate_tax") and not any(_names_tax(said, k, value) for k in _PAID_TO), _by_place(said)
+        # In parts up to two months after its day.
+        by_place = unnamed and place == label and -45 <= (date.fromisoformat(t["event_date"]) - date.fromisoformat(due)).days <= 62
+        if named or by_place or by_size and place in (None, label) and not interim:
             paid += t["gross"] - t.get("bank_fee", 0)
             shown.append(t["id"])
     left = amount - paid
@@ -620,9 +621,12 @@ def _who(question: str, directory: Directory) -> tuple[set[str], str, str]:
     return set(), "", passed
 
 
-_OWN_TAX = re.compile("원천징수세|원천세|(?:법인)?지방소득세")  # The longer word is how a told tax may be called.
+_WAGE_TAX = r"(?:근로|사업|(?<!종합)(?<!지방)(?<!법인)(?<!양도))소득세"
+_OWN_TAX = re.compile(rf"원천징수세|원천세|(?:법인)?지방소득세|{_WAGE_TAX}|(?:직원|급여|월급).{{0,6}}세금")  # The longer word is how a told tax may be called.
 _TAX_BESIDE = re.compile(rf"세금\s*{_AND}\s*(?:{_FIGURE.pattern})|(?:{_FIGURE.pattern})\s*{_AND}\s*세금(?!\s?계산서)")
 _ANY_TAX = r"(?:세금|원천세|(?:법인)?지방소득세|법인세|부가가치세|부가세)"
+_TAX_WHEN = re.compile("^(?!.*(?:신고|해줘|해주|대신|환급|돌려))(?:.*(?:세금(?!계산서)|원천세|지방소득세).{0,8}(?:언제|납부일)|.*언제.{0,6}(?:세금(?!계산서)|원천세|지방소득세))")
+_TAX_DUE = re.compile(rf"낼{_ANY_TAX}|{_ANY_TAX}(?:을|를)?(?:얼마나?)?내야")
 _TAX_REST = re.compile(rf"남은{_ANY_TAX}|{_ANY_TAX}(?:이|가|은|는|도)?(?:아직|얼마나?|더)*남")
 _BARE_TAX = re.compile("(?:올해|금년)?(?:세금|원천세|(?:법인)?지방소득세)(?:은|는|이|가|요)*(?:얼마)?")
 _MUST_PAY = re.compile("내야|낼|안낸|안냈|못낸|못냈|덜낸|납부할|납부해야")
@@ -633,15 +637,18 @@ def _taxes_asked(q: str, learned: str | None, side: str) -> tuple[tuple[str, ...
     """The taxes a question is about, and whether it asks for those paid and for those still to pay."""
     q = q.replace("세금계산서", "")
     rest = _TAX_REST.search(q) and not re.search("통장|잔액|잔고|현금", q)  # What is left of the tax, not of the money.
+    rest = rest or _TAX_DUE.search(q) and not re.search("통장|잔액|잔고|현금|모자|부족|남[아은았]|있[어나]", q)
     # The learned part may guess profit for a short question; only a word for another figure makes it one.
-    if not rest and (learned in ("balance", "forecast", "shortfall", "wages", "card_bill", "social_insurance", "top_party", "largest")
+    if not rest and not (learned == "wages" and _OWN_TAX.search(q)) and (learned in ("balance", "forecast", "shortfall", "wages", "card_bill", "social_insurance", "top_party", "largest")
                      or learned == "profit" and _EXCEPT.search(q)  # What is left after costs and taxes.
                      or side not in ("", "paid", "payable", "corporate_tax", "vat")):
         return (), False, False
-    unpaid = bool(rest or _UNPAID.search(q) or "다냈" in q)
+    unpaid = bool(rest or _UNPAID.search(q) or _TAX_WHEN.search(q) and not re.search(_SPENT, q) or "다냈" in q)
     paid = bool(re.search(_SPENT, _UNPAID.sub("", q)))
+    if re.search("(?:그밖의|기타|나머지)세금", q):
+        return TAXES[-1:], True, False  # Only what was paid of these is in the books.
     if named := _OWN_TAX.search(q):
-        names = ("원천세",) if "원천" in named[0] else ("법인지방소득세",)
+        names = ("법인지방소득세",) if "지방소득세" in named[0] else ("원천세",)
     elif "법인세" in q:
         # What it will be is a question of its own; what of it is paid or must be paid is one about the table.
         both = q.count("법인세") > 1 or "다냈" in q
@@ -755,8 +762,8 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
         learned, options = meant, []
     else:
         learned, options = understand(masked, by_words, sides.pop() if len(sides) == 1 else None)
-    if _BARE_TAX.fullmatch(q) and not meant:
-        learned, options = "paid", []  # Too short for the learned part, but clear.
+    if not meant and (_BARE_TAX.fullmatch(q) or _TAX_WHEN.search(q) and not re.search(_SPENT, q)):
+        learned, options = "payable" if _TAX_WHEN.search(q) else "paid", []  # Too short for the learned part, but clear.
     if set(options) == {"balance", "forecast"}:
         learned, options = "balance", []  # The day asked about decides between the two.
     if learned in ("refuse", "outside") or learned is None and not options:
@@ -967,8 +974,17 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
                 parts[0]["figures"] += [dict(label="낸 " + name, amount=sum_of(rows), ids=sorted(t["id"] for t in rows)) for name, rows in each]
                 parts[0]["text"] += " " + ", ".join(f"{name} {sum_of(rows):,}원" for name, rows in each) + "입니다."
         if taxes_left:
+            when_due, undated = "앞으로", ""
+            if not taxes_were and not whole_year and re.search("내야|낼|납부할", q) and re.search("월|달|분기|반기", q):  # A month was asked about: what falls due in it.
+                begin = max(asked[0], as_of + timedelta(1)) if asked[1] > as_of else asked[0]
+                months = {(begin.month - 1 + n) % 12 + 1 for n in range((asked[1].year - begin.year) * 12 + asked[1].month - begin.month + 1)}
+                when_due = f"{min(months)}월에" if len(months) == 1 else f"{min(months)}~{max(months)}월에"
+                undated = "".join(f" {t['name']} {t['due']:,}원은 기한이 적혀 있지 않아 넣지 않았습니다." for t in ahead if t["due"] and not t["due_on"])
+                ahead = [t for t in ahead if t["due_on"] and int(t["due_on"][5:7]) in months]
+                near = {m: min(t["due_on"][:7] for t in ahead if int(t["due_on"][5:7]) == m) for m in {int(t["due_on"][5:7]) for t in ahead}}
+                ahead = [t for t in ahead if t["due_on"][:7] == near[int(t["due_on"][5:7])]]  # April is the nearest April with something to pay.
             owed, total_due = [t for t in ahead if (t["due"] or 0) > 0], tax_total(ahead)
-            left = show("앞으로 낼 " + called, total_due, [i for t in owed for i in t["ids"]], f"계산서와 카드 기록이 아직 없어서 앞으로 낼 {called} 금액을 알 수 없어요.")
+            left = show(f"{when_due} 낼 {called}", total_due, [i for t in owed for i in t["ids"]], f"계산서와 카드 기록이 아직 없어서 앞으로 낼 {called} 금액을 알 수 없어요.")
             if total_due is None:
                 return dict(parts[0], text=parts[0]["text"] + " " + left["text"]) if parts else left
             if parts:  # The period is of what was paid; what is ahead is as of today.
@@ -982,6 +998,7 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
             left["text"] += "".join(f" {as_of.year}년 {names}는 아직 계산할 수 없어 넣지 않았습니다." for names in [", ".join(t["name"] for t in ahead if t["due"] is None)] if names)
             if any(t["name"] != "원천세" for t in owed):
                 left["text"] += " 신고 전 예상 금액입니다."
+            left["text"] += undated
             parts.append(left)
         return dict(parts[0], text=" ".join(p["text"] for p in parts), figures=[f for p in parts for f in p["figures"]])
     if intent == "corporate_tax" and start.year != end.year:
