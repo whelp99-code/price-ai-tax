@@ -38,7 +38,8 @@ def _source(books: dict, ident: str) -> dict | None:
 
 def money(books: dict, as_of: date) -> dict:
     books = provisional.as_known(books, as_of)
-    taxes = ask.tax_schedule(books, as_of, settled=True)
+    schedule = ask.tax_schedule(books, as_of, settled=True, late=True)
+    taxes = ask.recent(schedule, as_of)
     misses = cash_forecast._misses(books, as_of)  # The slow part: the forecast and the morning text share it.
     ahead = cash_forecast.outlook(books, as_of, 60, taxes, misses)
     snapshot = cash_forecast._snapshot(books, as_of)
@@ -70,6 +71,7 @@ def money(books: dict, as_of: date) -> dict:
         if not has["통장"]:
             year = dict(year, revenue=None, profit=None, range=None)
             tax = dict(tax, total=None, range=None)
+    taxes_year = _taxes(as_of, snapshot, schedule, ask.taxes_ahead(books, as_of, schedule, dues), bool(has["통장"]))
     return dict(as_of=as_of.isoformat(), balance=ahead["start"]["balance"], balance_on=max([t["event_date"] for t in snapshot["bank"]] + [f["date"] for f in snapshot["facts"] if f["type"] == "opening_balance" and f["balance_type"] == "cash"], default=None), reason=ahead["reason"],
                 cards_until=max((u["usedDate"] for u in books["card_uses"]), default=None),
                 points=ahead["points"], shortfall=ahead["shortfall"],
@@ -78,10 +80,27 @@ def money(books: dict, as_of: date) -> dict:
                 **sides, unclear=owed["unclear"],
                 year=dict(revenue=year["revenue"], profit=year["profit"], profit_range=year["range"], lines=year["lines"],
                           balance_gap=year["balance_check"]["difference"], assumptions=_left_out(books) + [f"원화가 아닌 거래 {len(books['foreign'])}건은 더하지 않았습니다."] * bool(books["foreign"]) + year["assumptions"], questions=year["open_questions"][:30]),
-                vat=vat,
+                vat=vat, taxes=taxes_year,
                 corporate_tax=dict(total=tax["total"], ids=tax["ids"], range=tax["range"], due_on=tax.get("due_on"), local_due_on=tax.get("local_due_on"),
                                    assumptions=tax["assumptions"]),
                 brief=morning_brief.text(morning_brief.brief(books, as_of, taxes, misses)))
+
+
+def _taxes(as_of: date, snapshot: dict, schedule: list[dict], ahead: list[dict], bank: bool) -> dict:
+    """Every tax of the year in one table: what left the bank, and what is still to pay with its day."""
+    first = f"{as_of.year}-01-01"
+    paid = ask.named_as_scheduled(ask.taxes_paid(snapshot, first), schedule)
+    rows = [dict(name=name, paid=sum(t["gross"] for t in paid[name]) if bank else None,
+                 dues=[dict(due=t["due"], due_on=t["due_on"], year=t.get("year")) for t in ahead if t["name"] == name])
+            for name in ask.TAXES if name != "그 밖의 세금" or paid[name]]
+    nature = lambda t: (t.get("bank_nature") or {}).get("value")
+    year = [t for t in snapshot["transactions"] if t["kind"] == "bank" and t["event_date"] >= first]
+    payments = [dict(id=t["id"], name=name, date=t["event_date"], amount=t["gross"]) for name in ask.TAXES for t in paid[name]]
+    return dict(paid=sum(p["amount"] for p in payments) if bank else None, due=ask.tax_total(ahead),
+                rows=rows, payments=sorted(payments, key=lambda p: p["date"]),
+                unanswered=sum(t["gross"] for t in ask.taxes_unanswered(snapshot, first, {p["id"] for p in payments})),
+                refunded=sum(t["gross"] for t in year if t["direction"] == "receipt" and nature(t) == "tax_refund"),
+                insurance=sum(t["gross"] - t.get("bank_fee", 0) for t in year if t["direction"] == "payment" and nature(t) == "social_insurance") if bank else None)
 
 
 UPLOADS = {"card_transactions": "카드 사용", "tax_invoice_list": "세금계산서", "tax_invoice_xml": "세금계산서", "bank_statement": "통장 거래"}

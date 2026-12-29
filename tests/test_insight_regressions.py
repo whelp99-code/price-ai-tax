@@ -63,7 +63,7 @@ for (const f of ['step_up', 'owner', 'discrepancies', 'money']) vm.runInContext(
 def test_the_next_login_never_sees_the_last_company_while_loading() -> None:
     script = BROWSER + """
 const money = el('#view-money'); money.id = 'view-money';
-const page = { as_of: '2026-09-20', balance: 12345, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 5000, parties: [{ party: '첫회사고객', total: 5000, invoices: [] }], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 77, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] } };
+const page = { as_of: '2026-09-20', balance: 12345, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 5000, parties: [{ party: '첫회사고객', total: 5000, invoices: [] }], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 77, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] }, taxes: { paid: 0, due: 0, rows: [], payments: [], refunded: 0, insurance: 0 } };
 const session = id => ({ csrf: id, companies: [{ id, name: id }] });
 (async () => {
   ctx.refresh = async () => {};
@@ -816,7 +816,7 @@ def test_a_word_beside_a_company_is_never_passed_over_in_silence() -> None:
 def test_a_late_answer_never_replaces_the_answer_to_a_newer_question() -> None:
     script = BROWSER + """
 const money = el('#view-money'); money.id = 'view-money';
-const page = { as_of: '2026-09-20', balance: 1, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 0, parties: [], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 0, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] } };
+const page = { as_of: '2026-09-20', balance: 1, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 0, parties: [], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 0, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] }, taxes: { paid: 0, due: 0, rows: [], payments: [], refunded: 0, insurance: 0 } };
 const all = n => [n, ...n.children.flatMap(c => c instanceof Node ? all(c) : [])];
 (async () => {
   ctx.refresh = async () => {};

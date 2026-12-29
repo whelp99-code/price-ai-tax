@@ -274,3 +274,302 @@ def test_side_changes_odds_tenfold(monkeypatch: pytest.MonkeyPatch, scores: tupl
     monkeypatch.setattr("price.ask_intent._learned", lambda: learned)
     monkeypatch.setattr("price.ask_intent.marks", lambda *_: {"w:x"})
     assert ranked("x", "", side)[0][1] == best
+
+
+@pytest.fixture
+def taxed(books: Row) -> Row:
+    """VAT, withheld tax and corporate tax paid; one tax row a person gave to an invoice."""
+    pay = lambda ident, day, gross, value, name="국고": dict(id=ident, kind="bank", direction="payment", counterparty=name, event_date=day, gross=gross, bank_nature={"value": value} if value else None)
+    rows = [pay("v", "2026-01-26", 700, "vat"), pay("h", "2026-02-10", 30, "withholding_tax"), pay("c", "2026-03-30", 500, "other_tax", "법인세 납부"),
+            pay("i", "2026-02-11", 90, "social_insurance"), pay("l", "2026-03-02", 60, "vat"), pay("old", "2025-12-31", 40, "withholding_tax")]
+    return dict(books, transactions=[*books["transactions"], *rows], allocations=[dict(id="a", bank_id="l", invoice_id="p", amount=60)],
+                facts=[*books["facts"], dict(id="w1", state="ACTIVE", type="accrued_cost", party="원천징수세 2월", note="payroll_expense", date="2026-03-31", supply=100, tax=0, said_at="2026-02-20T00:00:00+00:00")])
+
+
+@pytest.mark.parametrize("question,amount,ids", [
+    ("올해 세금 얼마 냈어?", 1230, "vhc"), ("올해 낸 세금 총 얼마야?", 1230, "vhc"), ("2월에 낸 세금 얼마야?", 30, "h"),
+    ("원천세 얼마 냈어?", 30, "h"), ("원천징수세 얼마 냈어?", 30, "h"), ("올해 법인세 얼마 냈어?", 500, "c"), ("지방소득세 얼마 냈어?", 0, ""),
+])
+def test_tax_paid_is_every_tax_and_no_insurance(taxed: Row, question: str, amount: int, ids: str) -> None:
+    said = answer(question, taxed, TODAY)
+    assert (said["status"], said["figures"][0]["amount"], set(said["figures"][0]["ids"])) == ("answered", amount, set(ids)), said["text"]
+
+
+def test_tax_ahead_names_each_tax_with_its_day(taxed: Row) -> None:
+    said = answer("앞으로 낼 세금 얼마야?", taxed, TODAY)
+    schedule = {t["label"]: t["amount"] for t in tax_schedule(taxed, TODAY)}
+    assert schedule["부가세"] > 0
+    assert said["figures"][0]["amount"] == sum(schedule.values()) + 100
+    assert all(f"{t['label']} {t['amount']:,}원({t['date']}까지)" in said["text"] for t in tax_schedule(taxed, TODAY)) and "원천세 100원" in said["text"]
+    paid = dict(taxed, transactions=[*taxed["transactions"], dict(id="h2", kind="bank", direction="payment", counterparty="국고", event_date="2026-03-10", gross=100, bank_nature={"value": "withholding_tax"})])
+    assert "원천세" not in answer("앞으로 낼 세금 얼마야?", paid, TODAY)["text"]  # Paid since it was told.
+
+
+def test_tax_beside_another_question_is_not_a_sum_of_taxes(taxed: Row) -> None:
+    assert answer("올해 세금하고 월급 얼마 나갔어?", taxed, TODAY)["status"] == "unknown"
+    assert answer("세금과 급여를 내도 돈이 모자라지 않아?", taxed, TODAY)["intent"] == "shortfall"
+    assert answer("세금계산서 얼마 끊었어?", taxed, TODAY)["intent"] == "sales"
+    assert answer("올해 앞집 세금 얼마나 냈대?", taxed, TODAY)["status"] == "refused"
+
+
+@pytest.mark.parametrize("question", ["남은 세금 얼마야?", "세금 얼마 남았어?", "안 낸 세금 얼마야?"])
+def test_what_is_left_of_the_tax_is_not_the_balance(taxed: Row, question: str) -> None:
+    assert answer(question, taxed, TODAY)["figures"][0] == answer("앞으로 낼 세금 얼마야?", taxed, TODAY)["figures"][0]
+    assert answer("세금 내고 나면 통장에 얼마 남아?", taxed, TODAY)["intent"] != "taxes"
+
+
+def test_tax_paid_and_ahead_asked_together_are_both_told(taxed: Row) -> None:
+    said = {f["label"]: f["amount"] for f in answer("올해 낸 세금과 앞으로 낼 세금 얼마야?", taxed, TODAY)["figures"]}
+    assert said["낸 세금"] == 1230 and said["앞으로 낼 세금"] == answer("앞으로 낼 세금 얼마야?", taxed, TODAY)["figures"][0]["amount"]
+
+
+@pytest.mark.parametrize("day", [date(2027, 4, 30), date(2027, 5, 1), date(2027, 8, 1)])
+def test_corporate_tax_long_overdue_is_still_to_pay(books: Row, day: date) -> None:
+    said = answer("앞으로 낼 세금 얼마야?", books, day)["text"]
+    assert "(2027-03-31까지)" in said and "(2027-04-30까지)" in said
+    opened = dict(books, facts=[dict(id="o", state="ACTIVE", type="opening_balance", balance_type="cash", party="보통예금", date="2027-01-01", amount=1, supply=1)])
+    assert "2027-03-31" not in answer("앞으로 낼 세금 얼마야?", opened, day)["text"]  # Stray invoices of a year the books do not hold.
+
+
+@pytest.mark.parametrize("question,intent", [("미리 낸 세금 말고 예상 법인세 얼마야?", "corporate_tax"), ("기존에 낸 돈을 감안해 예상 법인세 알려줘", "corporate_tax"), ("올해 낸 법인세와 앞으로 낼 법인세 얼마야?", "taxes")])
+def test_the_expected_corporate_tax_stays_a_question_of_its_own(taxed: Row, question: str, intent: str) -> None:
+    assert answer(question, taxed, TODAY)["intent"] == intent
+
+
+@pytest.mark.parametrize("tax", ["원천세", "원천징수세", "지방소득세"])
+@pytest.mark.parametrize("form", ["{}는?", "{} 얼마야?", "{} 얼마 남았어?", "{} 얼마나 남았어?", "남은 {} 얼마야?", "올해 {} 얼마 남았어?"])
+def test_a_named_tax_is_read_in_every_form(taxed: Row, tax: str, form: str) -> None:
+    said = {f["label"]: f["amount"] for f in answer(form.format(tax), taxed, TODAY)["figures"]}
+    left = 100 if "원천" in tax else next(t["amount"] for t in tax_schedule(taxed, TODAY) if t["label"] == "법인지방소득세")
+    assert next(v for k, v in said.items() if k.startswith("앞으로 낼")) == left
+
+
+@pytest.mark.parametrize("tax", ["법인세", "부가세"])
+def test_what_is_left_of_a_named_tax_is_not_the_profit(taxed: Row, tax: str) -> None:
+    due = sum(t["amount"] for t in tax_schedule(taxed, TODAY) if (t["label"] == "부가세") == (tax == "부가세"))
+    assert answer(f"{tax} 얼마 남았어?", taxed, TODAY)["figures"][0]["amount"] == due
+
+
+def test_a_corporate_tax_known_by_its_size_is_paid_under_its_name(books: Row) -> None:
+    day = date(2027, 3, 26)
+    due = next(t["amount"] for t in tax_schedule(books, day) if t["label"] == "법인세")
+    paid = dict(books, transactions=[*books["transactions"], dict(id="z", kind="bank", direction="payment", counterparty="국세청", event_date="2027-03-20", gross=due, bank_nature={"value": "other_tax"})])
+    assert answer("올해 법인세 얼마 냈어?", paid, day)["figures"][0]["amount"] == due
+    said = answer("앞으로 낼 세금 얼마야?", paid, day)["text"]
+    assert "법인세 " + f"{due:,}원(" not in said and "2027년 법인세, 법인지방소득세는" in said
+
+
+@pytest.mark.parametrize("question", ["세금은?", "세금 얼마?", "올해 세금은?"])
+def test_a_bare_word_for_tax_is_told_in_full(taxed: Row, question: str) -> None:
+    assert answer(question, taxed, TODAY)["text"] == answer("올해 세금 얼마야?", taxed, TODAY)["text"]
+
+
+@pytest.mark.parametrize("question", ["법인세 얼마 남았어?", "법인세 얼마 내야 해?", "법인세 안 낸 거 있어?"])
+def test_what_is_still_to_pay_of_corporate_tax_is_less_what_was_paid(books: Row, question: str) -> None:
+    day = date(2027, 3, 26)
+    full = sum(t["amount"] for t in tax_schedule(books, day) if t["label"] != "부가세")
+    part = dict(books, transactions=[*books["transactions"], dict(id="z", kind="bank", direction="payment", counterparty="법인세 납부", event_date="2027-03-20", gross=200, bank_nature={"value": "other_tax"})])
+    assert answer(question, part, day)["figures"][0]["amount"] == full - 200
+
+
+def test_what_is_left_after_costs_and_taxes_is_the_profit(taxed: Row) -> None:
+    assert answer("올해 번 데서 비용이고 세금이고 다 빼면 얼마 남노?", taxed, TODAY)["intent"] == "profit"
+
+
+@pytest.mark.parametrize("label,payee,days,parts,counted", [
+    ("법인세", "국고_가상회사", ("2027-03-30", "2027-04-29"), (300, 200), True),
+    ("법인세", "국세청", ("2027-03-20",), (300,), True),
+    ("법인지방소득세", "지방소득세", ("2027-04-20",), (20,), True),
+    ("법인지방소득세", "가나도다라시(가상회사", ("2027-04-20",), (35,), True),
+    ("법인지방소득세", "강남구청", ("2027-04-20",), (20,), False),
+    ("법인세", "세무서", ("2027-04-20",), (100,), False),
+    ("법인지방소득세", "다라시청 자동차세", ("2027-04-20",), (20,), False),
+    ("법인세", "국고_가상회사", ("2027-01-20",), (200,), False),
+])
+def test_corporate_tax_paid_in_parts_without_its_name(books: Row, label: str, payee: str, days: tuple, parts: tuple, counted: bool) -> None:
+    today = date(2027, 5, 2)
+    full = next(t["amount"] for t in tax_schedule(books, today, late=True) if t["label"] == label)
+    rows = [dict(id=f"z{n}", kind="bank", direction="payment", counterparty=payee, event_date=day, gross=part, bank_nature={"value": "other_tax"}) for n, (day, part) in enumerate(zip(days, parts))]
+    paid = dict(books, transactions=[*books["transactions"], *rows])
+    left = next(t["amount"] for t in tax_schedule(paid, today, late=True) if t["label"] == label)
+    assert left == full - sum(parts) * counted
+    said = {f["label"]: f["amount"] for f in answer("올해 세금 얼마 냈어?", paid, today)["figures"]}
+    assert said["낸 세금"] == sum(parts)
+    assert answer(f"올해 {label} 얼마 냈어?", paid, today)["figures"][0]["amount"] == sum(parts) * counted
+
+
+@pytest.mark.parametrize("question,amount", [("작년 세금 얼마야?", 40), ("3월 세금 얼마야?", 500), ("2월 원천세 얼마야?", 30)])
+def test_tax_of_a_period_is_what_was_paid_in_it(taxed: Row, question: str, amount: int) -> None:
+    said = answer(question, taxed, TODAY)
+    assert [f["amount"] for f in said["figures"]][0] == amount and "앞으로" not in said["text"]
+
+
+def test_tax_paid_before_the_books_were_opened_is_not_a_plain_zero(taxed: Row) -> None:
+    opened = dict(taxed, facts=[*taxed["facts"], dict(id="o", state="ACTIVE", type="opening_balance", balance_type="cash", party="보통예금", date="2026-01-01", amount=1, supply=1)])
+    assert "2026-01-01부터" in answer("작년 세금 얼마 냈어?", opened, TODAY)["text"]
+    assert "2026-01-01부터" not in answer("올해 세금 얼마 냈어?", opened, TODAY)["text"]
+
+
+@pytest.mark.parametrize("payee,like,settles", [("국고", "법인지방소득세", None), ("서울시청", "법인세", None), ("서울시청", "법인지방소득세", "법인지방소득세"), ("납부", "법인세", "법인세")])
+@pytest.mark.parametrize("day", ["2027-03-20", "2027-04-20"])
+def test_one_tax_payment_settles_one_tax_or_none(books: Row, payee: str, like: str, settles: str | None, day: str) -> None:
+    today = date(2027, 5, 2)
+    full = {t["label"]: t["amount"] for t in tax_schedule(books, today, late=True) if t["label"] != "부가세"}
+    paid = dict(books, transactions=[*books["transactions"], dict(id="z", kind="bank", direction="payment", counterparty=payee, event_date=day, gross=full[like], bank_nature={"value": "other_tax"})])
+    left = {t["label"]: t["amount"] for t in tax_schedule(paid, today, late=True) if t["label"] != "부가세"}
+    assert left == {k: v for k, v in full.items() if k != settles}  # Neither tax is taken for one of another size.
+
+
+def test_the_other_taxes_are_asked_by_their_name(taxed: Row) -> None:
+    more = dict(taxed, transactions=[*taxed["transactions"], dict(id="g", kind="bank", direction="payment", counterparty="강남구청", event_date="2026-03-15", gross=25, bank_nature={"value": "other_tax"})])
+    assert [f["amount"] for f in answer("그 밖의 세금 얼마 냈어?", more, TODAY)["figures"]] == [25]
+
+
+@pytest.mark.parametrize("question,labels", [("4월에 낼 세금 얼마야?", ["부가세"]), ("3월에 세금 얼마 내야 해?", ["법인세"]), ("5월에 낼 세금 얼마야?", [])])
+def test_tax_to_pay_in_a_month_is_what_falls_due_in_it(taxed: Row, question: str, labels: list) -> None:
+    said = answer(question, dict(taxed, transactions=[t for t in taxed["transactions"] if t["id"] != "c"]), date(2026, 5, 31))
+    due = {t["label"]: t["amount"] for t in tax_schedule(dict(taxed, transactions=[t for t in taxed["transactions"] if t["id"] != "c"]), date(2026, 5, 31), late=True)}
+    assert said["figures"][0]["amount"] == sum(due[k] for k in labels) and "원천세 100원은 기한이" in said["text"], said["text"]
+
+
+@pytest.mark.parametrize("question,same", [("세금 언제 내?", "앞으로 낼 세금 얼마야?"), ("다음 세금은 언제야?", "앞으로 낼 세금 얼마야?"), ("직원 세금 얼마 냈어?", "원천세 얼마 냈어?"), ("월급에서 뗀 세금 얼마야?", "원천세 얼마야?"), ("다음 달에 낼 세금 얼마야?", "4월에 낼 세금 얼마야?"), ("소득세 얼마 냈어?", "원천세 얼마 냈어?")])
+def test_other_words_for_the_same_tax(taxed: Row, question: str, same: str) -> None:
+    assert answer(question, taxed, TODAY)["figures"] == answer(same, taxed, TODAY)["figures"]
+
+
+def test_a_request_or_an_invoice_is_no_question_about_the_day_of_a_tax(taxed: Row) -> None:
+    assert answer("이번 원천세 신고도 기한 전에 대신 신고해 줘요.", taxed, TODAY)["status"] == "refused"
+    assert answer("이번 달 세금계산서 중 제일 큰 거 언제 끊었어?", taxed, TODAY)["intent"] == "largest"
+    assert "앞으로 낼 법인세" in answer("어제 고마웠어 법인세는 얼마쯤 낼 것 같아", taxed, TODAY)["text"]
+
+
+@pytest.mark.parametrize("question", ["1월에 낼 세금 얼마야?", "이번 달에 낼 세금 얼마야?", "1월에 세금 얼마 내야 해?"])
+@pytest.mark.parametrize("day", [date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 31), date(2027, 2, 1)])
+def test_tax_due_in_january_leaves_out_march(books: Row, question: str, day: date) -> None:
+    late = dict(books["transactions"][0], id="d", event_date="2026-12-01")
+    due = {t["date"][5:7]: t["amount"] for t in tax_schedule(dict(books, transactions=[late]), day, late=True) if t["label"] == "부가세"}
+    said = answer(question, dict(books, transactions=[late, *books["transactions"][2:]]), day)
+    assert said["figures"][0]["amount"] == (due["01"] if "이번" not in question or day.month == 1 else 0), said["text"]
+
+
+def test_a_quarter_still_running_has_its_later_months_too(books: Row) -> None:
+    said = answer("이번 분기에 낼 세금 얼마야?", books, date(2027, 1, 5))["text"]
+    assert "2027-03-31까지" in said and "2027-04-30까지" not in said
+
+
+@pytest.mark.parametrize("question,day,days", [
+    ("이번 분기에 낼 세금 얼마야?", (2026, 3, 31), []), ("이번 달에 낼 세금 얼마야?", (2026, 3, 31), []), ("상반기에 낼 세금 얼마야?", (2026, 3, 31), ["2026-04-27"]),
+    ("1분기에 낼 세금 얼마야?", (2026, 5, 31), []), ("1분기에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31"]), ("다음 분기에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31"]),
+    ("다음 달에 낼 세금 얼마야?", (2026, 3, 31), ["2026-04-27"]), ("내년에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31", "2027-04-30"]), ("내년 3월에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31"]),
+    ("작년에 낼 세금 얼마야?", (2027, 1, 5), ["2026-04-27"]), ("올해 3월에 낼 세금 얼마야?", (2026, 12, 31), []), ("3월까지 낼 세금 얼마야?", (2026, 12, 31), ["2026-04-27", "2027-03-31"]),
+])
+def test_tax_due_within_the_time_asked_about(books: Row, question: str, day: tuple, days: list) -> None:
+    due = [t for t in tax_schedule(books, date(*day), late=True) if t["date"] in days]
+    said = answer(question, books, date(*day))
+    assert len(due) == len(days) and said["figures"][0]["amount"] == sum(t["amount"] for t in due), said["text"]
+
+
+@pytest.mark.parametrize("question", ["1월 세금 얼마야?", "이번 달 세금 얼마야?"])
+def test_january_by_itself_is_what_was_paid_in_it(books: Row, question: str) -> None:
+    paid = dict(id="h", kind="bank", direction="payment", counterparty="국고", event_date="2027-01-03", gross=30, bank_nature={"value": "withholding_tax"})
+    said = answer(question, dict(books, transactions=[*books["transactions"], paid]), date(2027, 1, 5))
+    assert said["figures"][0]["amount"] == 30 and "앞으로" not in said["text"]
+
+
+@pytest.mark.parametrize("question", ["작년 세금과 올해 세금", "올해 세금과 작년 세금 얼마야?", "1월 세금 3월 세금 얼마야?"])
+def test_tax_of_two_periods_is_asked_back(taxed: Row, question: str) -> None:
+    assert answer(question, taxed, TODAY)["figures"] == []
+
+
+def test_a_payment_of_the_size_of_the_vat_is_no_part_of_corporate_tax(books: Row) -> None:
+    more = [dict(books["transactions"][0], id="q1", event_date="2027-03-31", net=5000, tax=500, gross=5500),
+            dict(id="z", kind="bank", direction="payment", counterparty="세무서", event_date="2027-04-20", gross=500, bank_nature={"value": "other_tax"})]
+    left = lambda rows: {(t["label"], t["date"][:4]): t["amount"] for t in tax_schedule(dict(books, transactions=rows), date(2027, 4, 25), late=True)}
+    assert left([*books["transactions"], *more])["법인세", "2027"] == left([*books["transactions"], more[0]])["법인세", "2027"]
+
+
+def test_the_nearest_january_is_the_coming_one_in_december(books: Row) -> None:
+    sales = [dict(books["transactions"][0], id=i, event_date=d, net=n, tax=n // 10, gross=n * 11 // 10) for i, d, n in (("a", "2025-11-15", 10000), ("b", "2026-11-15", 20000))]
+    said = answer("1월에 낼 세금 얼마야?", dict(books, transactions=[*sales, books["transactions"][2]], facts=[]), date(2026, 12, 31))
+    assert said["figures"][0]["amount"] == 2000 and "2027-01-25까지" in said["text"]
+
+
+@pytest.mark.parametrize("month", [1, 2])
+def test_books_without_a_row_in_that_month_still_know_what_falls_due(books: Row, month: int) -> None:
+    said = answer(f"{month}월에 낼 세금 얼마야?", dict(books, transactions=books["transactions"][:3], facts=[]), date(2026, 12, 31))
+    assert said["figures"][0]["amount"] == 0
+
+
+@pytest.mark.parametrize("net,gross,tax", [(9000, 500, 200), (9000, 800, 0)])
+def test_a_payment_of_the_size_of_an_old_vat_is_not_corporate_tax(books: Row, net: int, gross: int, tax: int) -> None:
+    rows = [dict(books["transactions"][0], net=net, tax=gross + tax, gross=net + gross + tax), *([dict(books["transactions"][1])] if tax else []), books["transactions"][2]]
+    pay = dict(id="z", kind="bank", direction="payment", counterparty="세무서", event_date="2027-04-20", gross=gross, bank_nature={"value": "other_tax"})
+    left = lambda rows: {t["label"]: t["amount"] for t in tax_schedule(dict(books, transactions=rows), date(2027, 4, 20), late=True)}
+    assert left(rows)["부가세"] == gross and left([*rows, pay]) == left(rows)
+
+
+LEFT = ["밀린", "미납", "체납된", "안 낸", "덜 낸", "남은", "앞으로 낼", "낼", "내야 할", "납부해야 할"]
+GONE = ["낸", "이미 낸", "이미 납부한", "납부한", "지금까지 낸", "빠져나간"]
+
+
+@pytest.mark.parametrize("words,left", [(LEFT, True), (GONE, False)])
+@pytest.mark.parametrize("tax", ["세금", "원천세", "지방소득세", "법인세", "부가세", "그 밖의 세금"])
+def test_every_way_to_say_paid_or_unpaid_tax(taxed: Row, words: list, left: bool, tax: str) -> None:
+    """The same amount as the rows of the table, whatever words are around the tax."""
+    other = dict(id="g", kind="bank", direction="payment", counterparty="강남구청", event_date="2026-03-15", gross=25, bank_nature={"value": "other_tax"})
+    said = dict(taxed, transactions=[*taxed["transactions"], other])
+    if left and tax == "그 밖의 세금":
+        return  # Nothing is known of what is still to pay of these.
+    due = {k: sum(t["amount"] for t in tax_schedule(said, TODAY, late=True) if t["label"] == k) for k in ("부가세", "법인세", "법인지방소득세")} | {"원천세": 100}
+    gone = {"부가세": 700, "원천세": 30, "법인세": 500, "법인지방소득세": 0, "그 밖의 세금": 25}
+    parts = {"세금": list(gone), "법인세": ["법인세", "법인지방소득세"], "지방소득세": ["법인지방소득세"]}.get(tax, [tax])
+    want = sum((due if left else gone).get(k, 0) for k in parts)
+    wrong = {q: r["text"] for w in words for e in ("", ("는?" if tax.endswith("세") else "은?"), " 얼마야?", " 알려줘")
+             if not (r := answer(q := f"{w} {tax}{e}", said, TODAY))["figures"] or r["figures"][0]["amount"] != want}
+    assert not wrong
+
+
+def test_last_year_without_rates_is_unknown_and_not_nothing(books: Row) -> None:
+    old = dict(books, transactions=[dict(books["transactions"][0], event_date="2025-06-01"), dict(books["transactions"][2], event_date="2026-01-05")], facts=[])
+    assert answer("법인세 얼마 남았어?", old, TODAY)["figures"] == [] and "2025년 법인세, 법인지방소득세는" in answer("앞으로 낼 세금 얼마야?", old, TODAY)["text"]
+
+
+@pytest.mark.parametrize("question,year", [("작년 세금 얼마 남았어?", 2026), ("작년 남은 세금", 2026), ("작년 밀린 세금", 2026), ("작년에 밀린 세금은?", 2026), ("작년 미납 세금 얼마야?", 2026)])
+def test_what_is_left_of_last_year_is_the_tax_on_that_year(books: Row, question: str, year: int) -> None:
+    more = dict(books, transactions=[*books["transactions"], dict(books["transactions"][0], id="n", event_date="2027-02-01", net=500, tax=50, gross=550)])
+    all_due = sum(t["amount"] for t in tax_schedule(more, date(2027, 2, 10), late=True))
+    said = answer(question, more, date(2027, 2, 10))
+    assert said["figures"][0]["amount"] == all_due - 50 and f"{year}년분" in said["text"], said["text"]
+
+
+@pytest.mark.parametrize("question,amount", [("나머지 세금 얼마 남았어?", 1578), ("소득세 얼마 남았어?", 100), ("근로소득세 얼마 냈어?", 30), ("3월 세금 얼마 남았어?", 611)])
+def test_more_words_for_what_is_left(taxed: Row, question: str, amount: int) -> None:
+    march = {t["label"]: t["amount"] for t in tax_schedule(taxed, TODAY, late=True)}["법인세"]
+    assert answer(question, taxed, TODAY)["figures"][0]["amount"] == (march if "3월" in question else amount)
+
+
+def test_a_payment_like_tax_without_an_answer_is_told_and_not_counted(taxed: Row) -> None:
+    more = dict(taxed, transactions=[*taxed["transactions"], dict(id="u", kind="bank", direction="payment", counterparty="국고_가상회사", event_date="2026-03-15", gross=77),
+                                     dict(id="n", kind="bank", direction="payment", counterparty="세무사 부가세 신고대행", event_date="2026-03-16", gross=99)])
+    said = answer("올해 세금 얼마 냈어?", more, TODAY)
+    assert said["figures"][0]["amount"] == 1230 and "아직 답하지 않으신 출금 77원" in said["text"]
+    assert "아직 답하지" not in answer("올해 세금 얼마 냈어?", taxed, TODAY)["text"]
+
+
+@pytest.mark.parametrize("payee", ["강남구청 재산세", "국세청 재산세", "자동차세", "부가세"])
+def test_a_payment_named_for_another_tax_is_no_corporate_tax_of_its_size(books: Row, payee: str) -> None:
+    left = lambda rows: {t["label"]: t["amount"] for t in tax_schedule(dict(books, transactions=rows), date(2027, 8, 1), late=True)}
+    full = left(books["transactions"])
+    for size in ("법인세", "법인지방소득세"):
+        paid = dict(id="z", kind="bank", direction="payment", counterparty=payee, event_date="2027-07-15", gross=full[size], bank_nature={"value": "other_tax"})
+        assert left([*books["transactions"], paid]) == full
+
+
+@pytest.mark.parametrize("question,known", [("작년 세금 얼마 남았어?", True), ("3월에 낼 세금 얼마야?", True), ("이번 달에 낼 세금 얼마야?", True), ("다음 달에 낼 세금 얼마야?", True), ("5월에 낼 세금 얼마야?", False)])
+def test_an_unknown_tax_is_told_in_the_time_it_falls_due(books: Row, question: str, known: bool) -> None:
+    old = dict(books, transactions=[dict(books["transactions"][0], event_date="2025-06-01"), dict(books["transactions"][2], event_date="2026-01-05")], facts=[])
+    assert ("아직 계산할 수 없" in answer(question, old, TODAY)["text"]) == known
+
+
+def test_what_is_left_of_the_other_taxes_is_not_known(taxed: Row) -> None:
+    assert answer("그 밖의 세금 얼마 남았어?", taxed, TODAY)["figures"] == []
