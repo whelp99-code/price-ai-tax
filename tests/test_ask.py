@@ -554,3 +554,22 @@ def test_a_payment_like_tax_without_an_answer_is_told_and_not_counted(taxed: Row
     said = answer("올해 세금 얼마 냈어?", more, TODAY)
     assert said["figures"][0]["amount"] == 1230 and "아직 답하지 않으신 출금 77원" in said["text"]
     assert "아직 답하지" not in answer("올해 세금 얼마 냈어?", taxed, TODAY)["text"]
+
+
+@pytest.mark.parametrize("payee", ["강남구청 재산세", "국세청 재산세", "자동차세", "부가세"])
+def test_a_payment_named_for_another_tax_is_no_corporate_tax_of_its_size(books: Row, payee: str) -> None:
+    left = lambda rows: {t["label"]: t["amount"] for t in tax_schedule(dict(books, transactions=rows), date(2027, 8, 1), late=True)}
+    full = left(books["transactions"])
+    for size in ("법인세", "법인지방소득세"):
+        paid = dict(id="z", kind="bank", direction="payment", counterparty=payee, event_date="2027-07-15", gross=full[size], bank_nature={"value": "other_tax"})
+        assert left([*books["transactions"], paid]) == full
+
+
+@pytest.mark.parametrize("question,known", [("작년 세금 얼마 남았어?", True), ("3월에 낼 세금 얼마야?", True), ("이번 달에 낼 세금 얼마야?", True), ("다음 달에 낼 세금 얼마야?", True), ("5월에 낼 세금 얼마야?", False)])
+def test_an_unknown_tax_is_told_in_the_time_it_falls_due(books: Row, question: str, known: bool) -> None:
+    old = dict(books, transactions=[dict(books["transactions"][0], event_date="2025-06-01"), dict(books["transactions"][2], event_date="2026-01-05")], facts=[])
+    assert ("아직 계산할 수 없" in answer(question, old, TODAY)["text"]) == known
+
+
+def test_what_is_left_of_the_other_taxes_is_not_known(taxed: Row) -> None:
+    assert answer("그 밖의 세금 얼마 남았어?", taxed, TODAY)["figures"] == []
