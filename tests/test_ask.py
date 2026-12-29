@@ -274,3 +274,39 @@ def test_side_changes_odds_tenfold(monkeypatch: pytest.MonkeyPatch, scores: tupl
     monkeypatch.setattr("price.ask_intent._learned", lambda: learned)
     monkeypatch.setattr("price.ask_intent.marks", lambda *_: {"w:x"})
     assert ranked("x", "", side)[0][1] == best
+
+
+@pytest.fixture
+def taxed(books: Row) -> Row:
+    """VAT, withheld tax and corporate tax paid; one tax row a person gave to an invoice."""
+    pay = lambda ident, day, gross, value, name="국고": dict(id=ident, kind="bank", direction="payment", counterparty=name, event_date=day, gross=gross, bank_nature={"value": value} if value else None)
+    rows = [pay("v", "2026-01-26", 700, "vat"), pay("h", "2026-02-10", 30, "withholding_tax"), pay("c", "2026-03-30", 500, "other_tax", "법인세 납부"),
+            pay("i", "2026-02-11", 90, "social_insurance"), pay("l", "2026-03-02", 60, "vat"), pay("old", "2025-12-31", 40, "withholding_tax")]
+    return dict(books, transactions=[*books["transactions"], *rows], allocations=[dict(id="a", bank_id="l", invoice_id="p", amount=60)],
+                facts=[*books["facts"], dict(id="w1", state="ACTIVE", type="accrued_cost", party="원천징수세 2월", note="payroll_expense", date="2026-03-31", supply=100, tax=0, said_at="2026-02-20T00:00:00+00:00")])
+
+
+@pytest.mark.parametrize("question,amount,ids", [
+    ("올해 세금 얼마 냈어?", 1230, "vhc"), ("올해 낸 세금 총 얼마야?", 1230, "vhc"), ("2월에 낸 세금 얼마야?", 30, "h"),
+    ("원천세 얼마 냈어?", 30, "h"), ("원천징수세 얼마 냈어?", 30, "h"), ("올해 법인세 얼마 냈어?", 500, "c"), ("지방소득세 얼마 냈어?", 0, ""),
+])
+def test_tax_paid_is_every_tax_and_no_insurance(taxed: Row, question: str, amount: int, ids: str) -> None:
+    said = answer(question, taxed, TODAY)
+    assert (said["status"], said["figures"][0]["amount"], set(said["figures"][0]["ids"])) == ("answered", amount, set(ids)), said["text"]
+
+
+def test_tax_ahead_names_each_tax_with_its_day(taxed: Row) -> None:
+    said = answer("앞으로 낼 세금 얼마야?", taxed, TODAY)
+    schedule = {t["label"]: t["amount"] for t in tax_schedule(taxed, TODAY)}
+    assert schedule["부가세"] > 0
+    assert said["figures"][0]["amount"] == sum(schedule.values()) + 100
+    assert all(f"{t['label']} {t['amount']:,}원({t['date']}까지)" in said["text"] for t in tax_schedule(taxed, TODAY)) and "원천세 100원" in said["text"]
+    paid = dict(taxed, transactions=[*taxed["transactions"], dict(id="h2", kind="bank", direction="payment", counterparty="국고", event_date="2026-03-10", gross=100, bank_nature={"value": "withholding_tax"})])
+    assert "원천세" not in answer("앞으로 낼 세금 얼마야?", paid, TODAY)["text"]  # Paid since it was told.
+
+
+def test_tax_beside_another_question_is_not_a_sum_of_taxes(taxed: Row) -> None:
+    assert answer("올해 세금하고 월급 얼마 나갔어?", taxed, TODAY)["status"] == "unknown"
+    assert answer("세금과 급여를 내도 돈이 모자라지 않아?", taxed, TODAY)["intent"] == "shortfall"
+    assert answer("세금계산서 얼마 끊었어?", taxed, TODAY)["intent"] == "sales"
+    assert answer("올해 앞집 세금 얼마나 냈대?", taxed, TODAY)["status"] == "refused"

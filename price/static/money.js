@@ -60,6 +60,44 @@
     if (side.told.amount) node.append(element('p', title === '받을 돈' ? `계산서를 아직 끊지 않았지만 알려 주신 ${won(side.told.amount)}은 넣지 않았습니다.` : `계산서가 오지 않았지만 알려 주신 비용 ${won(side.told.amount)}은 넣지 않았습니다.`, 'muted'));
     return node;
   }
+  function taxTable(data) {
+    const taxes = data.taxes, range = data.corporate_tax.range;
+    const node = card('올해 세금 한눈에', won(taxes.due), '앞으로 낼 세금을 모두 더한 예상 금액입니다.');
+    const table = element('table'), head = element('tr'), body = element('tbody'), top = element('thead');
+    for (const title of ['세금', '올해 낸 돈', '앞으로 낼 돈']) { const cell = element('th', title); cell.scope = 'col'; head.append(cell); }
+    top.append(head);
+    const until = text => (text.slice(0, 4) === data.as_of.slice(0, 4) ? '' : text.slice(0, 4) + '년 ') + day(text);
+    for (const row of taxes.rows) {
+      const line = element('tr'), name = element('th', row.name.replace('법인지방', '법인 지방')), left = element('td');
+      name.scope = 'row';
+      for (const item of row.dues) {
+        const back = item.due !== null && item.due < 0;
+        left.append(element('span', won(back ? -item.due : item.due), 'amount'));
+        if (back) left.append(element('small', '돌려받을 돈'));
+        left.append(element('small', item.due === null ? (row.dues.length > 1 ? '올해 몫은 아직 계산 못 함' : '아직 계산 못 함') : !item.due_on ? '적어 둔 예상 금액'
+          : until(item.due_on) + (back ? '까지 신고' : item.due_on < data.as_of ? '까지였음' : '까지')));
+      }
+      if (!row.dues.length) left.append(element('span', '없음', 'muted'));
+      line.append(name, element('td', won(row.paid), 'amount'), left);
+      body.append(line);
+    }
+    const total = element('tr', undefined, 'total'), title = element('th', '합계');
+    title.scope = 'row';
+    total.append(title, element('td', won(taxes.paid), 'amount'), element('td', won(taxes.due), 'amount'));
+    body.append(total);
+    table.append(top, body);
+    node.append(table);
+    if (taxes.payments.length) {
+      const list = element('ul');
+      list.append(fold('올해 낸 내역', taxes.payments.length + '건', rows => { for (const paid of taxes.payments) rows.append(line(`${day(paid.date)} ${paid.name}`, won(paid.amount))); }));
+      node.append(list);
+    }
+    if (range) node.append(element('p', `법인세와 법인지방소득세는 용도를 모르는 지출에 따라 합쳐서 ${won(range.low)}에서 ${won(range.high)} 사이입니다.`, 'muted'));
+    if (taxes.rows.some(row => row.dues.some(item => item.due < 0))) node.append(element('p', '돌려받을 돈은 들어올 날을 몰라 합계와 예상 잔액에 넣지 않았습니다.', 'muted'));
+    if (taxes.refunded) node.append(element('p', `올해 돌려받은 세금 ${won(taxes.refunded)}은 낸 돈에서 빼지 않았습니다.`, 'muted'));
+    if (taxes.insurance) node.append(element('p', `4대 보험으로 올해 낸 ${won(taxes.insurance)}은 세금이 아니어서 넣지 않았습니다.`, 'muted'));
+    return node;
+  }
   function askBox() {
     const node = element('section', undefined, 'card ask');
     node.append(element('h2', '궁금한 금액을 물어보세요'));
@@ -93,7 +131,7 @@
     };
     form.addEventListener('submit', event => { event.preventDefault(); run(input.value.trim()); });
     const chips = element('div', undefined, 'chips');
-    for (const text of ['받을 돈 총 얼마야?', '지난달 나간 돈은?', '돈 모자라는 날 있어?', '올해 이익 얼마야?']) chips.append(button(text, () => run(text)));
+    for (const text of ['받을 돈 총 얼마야?', '지난달 나간 돈은?', '돈 모자라는 날 있어?', '올해 이익 얼마야?', '올해 세금 얼마 냈어?']) chips.append(button(text, () => run(text)));
     node.append(form, chips, reply);
     return node;
   }
@@ -123,17 +161,7 @@
     const lines = element('ul');
     for (const row of data.year.lines) lines.append(fold(PLAIN[row.code] || row.name, won(row.amount), async rows => sources(rows, await request(prefix('/owner/money/lines/' + encodeURIComponent(row.code))))));
     profit.append(lines);
-    const tax = element('div');
-    const range = data.corporate_tax.range;
-    const back = data.vat.due < 0;
-    const vat = card(back ? '돌려받을 부가세' : data.vat.due_on && data.vat.due_on < data.as_of ? '납부일이 지난 부가세' : '다음 부가세', won(back ? -data.vat.due : data.vat.due), data.vat.due_on ? day(data.vat.due_on) + (back ? '까지 신고하는 분기입니다. 들어올 날을 몰라 예상 잔액에는 넣지 않았습니다.' : '까지') : '');
-    if (data.vat.later.length) {
-      const more = element('ul');
-      for (const q of data.vat.later) { const row = element('li'); row.append(line(day(q.due_on) + (q.due < 0 ? '까지 신고 · 돌려받을 돈' : '까지'), won(Math.abs(q.due)))); more.append(row); }
-      vat.append(more);
-    }
-    tax.append(card('법인세와 지방소득세 (예상)', won(data.corporate_tax.total), range ? `용도를 모르는 지출에 따라 ${won(range.low)}에서 ${won(range.high)} 사이입니다.` : ''), vat);
-    tax.className = 'stack';
+    const tax = taxTable(data);
     year.append(profit, tax);
     if (data.year.questions.length) {
       const asks = element('section', undefined, 'card'), list = element('ul');

@@ -70,6 +70,7 @@ def money(books: dict, as_of: date) -> dict:
         if not has["통장"]:
             year = dict(year, revenue=None, profit=None, range=None)
             tax = dict(tax, total=None, range=None)
+    taxes_year = _taxes(as_of, snapshot, ask.taxes_ahead(books, as_of, taxes, dues, year["corporate_tax"]), bool(has["통장"]), vat["due"] is None, not (has["매출"] or has["매입"] or has["카드"]))
     return dict(as_of=as_of.isoformat(), balance=ahead["start"]["balance"], balance_on=max([t["event_date"] for t in snapshot["bank"]] + [f["date"] for f in snapshot["facts"] if f["type"] == "opening_balance" and f["balance_type"] == "cash"], default=None), reason=ahead["reason"],
                 cards_until=max((u["usedDate"] for u in books["card_uses"]), default=None),
                 points=ahead["points"], shortfall=ahead["shortfall"],
@@ -78,10 +79,31 @@ def money(books: dict, as_of: date) -> dict:
                 **sides, unclear=owed["unclear"],
                 year=dict(revenue=year["revenue"], profit=year["profit"], profit_range=year["range"], lines=year["lines"],
                           balance_gap=year["balance_check"]["difference"], assumptions=_left_out(books) + [f"원화가 아닌 거래 {len(books['foreign'])}건은 더하지 않았습니다."] * bool(books["foreign"]) + year["assumptions"], questions=year["open_questions"][:30]),
-                vat=vat,
+                vat=vat, taxes=taxes_year,
                 corporate_tax=dict(total=tax["total"], ids=tax["ids"], range=tax["range"], due_on=tax.get("due_on"), local_due_on=tax.get("local_due_on"),
                                    assumptions=tax["assumptions"]),
                 brief=morning_brief.text(morning_brief.brief(books, as_of, taxes, misses)))
+
+
+def _taxes(as_of: date, snapshot: dict, ahead: list[dict], bank: bool, no_vat: bool, no_corporate: bool) -> dict:
+    """Every tax of the year in one table: what left the bank, and what is still to pay with its day.
+
+    A year without its rates yet leaves the tax of the year before in place; only books without any record know nothing.
+    """
+    first = f"{as_of.year}-01-01"
+    paid = ask.taxes_paid(snapshot, first)
+    unknown = ["부가세"] * no_vat + ["법인세", "법인지방소득세"] * no_corporate
+    ahead = [t for t in ahead if t["name"] not in unknown] + [dict(name=name, due=None, due_on=None) for name in unknown]
+    rows = [dict(name=name, paid=sum(t["gross"] for t in paid[name]) if bank else None,
+                 dues=[dict(due=t["due"], due_on=t["due_on"]) for t in ahead if t["name"] == name])
+            for name in ask.TAXES if name != "그 밖의 세금" or paid[name]]
+    nature = lambda t: (t.get("bank_nature") or {}).get("value")
+    year = [t for t in snapshot["transactions"] if t["kind"] == "bank" and t["event_date"] >= first]
+    payments = [dict(id=t["id"], name=name, date=t["event_date"], amount=t["gross"]) for name in ask.TAXES for t in paid[name]]
+    return dict(paid=sum(p["amount"] for p in payments) if bank else None, due=sum(t["due"] for t in ahead if (t["due"] or 0) > 0) if len(unknown) < 3 else None,
+                rows=rows, payments=sorted(payments, key=lambda p: p["date"]),
+                refunded=sum(t["gross"] for t in year if t["direction"] == "receipt" and nature(t) == "tax_refund"),
+                insurance=sum(t["gross"] - t.get("bank_fee", 0) for t in year if t["direction"] == "payment" and nature(t) == "social_insurance") if bank else None)
 
 
 UPLOADS = {"card_transactions": "카드 사용", "tax_invoice_list": "세금계산서", "tax_invoice_xml": "세금계산서", "bank_statement": "통장 거래"}

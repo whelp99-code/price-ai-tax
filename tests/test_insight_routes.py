@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from price.api import create_app
+from price.bank_entries import NatureAnswer
 from tests.conftest import PASSWORD, World
 
 
@@ -65,3 +66,26 @@ def test_asking_answers_with_rows_and_writes_nothing(client: TestClient, w: Worl
     assert stored() == before
     del client.headers["x-csrf-token"]
     assert client.post(path, json={"question": "받을 돈 얼마야"}).status_code == 403
+
+
+def test_the_tax_table_agrees_with_the_answer_and_the_other_figures(client: TestClient, w: World) -> None:
+    tax = w.tx(kind="bank", direction="payment", counterparty="국고", event_date="2026-07-25", net=300, tax=0, gross=300)
+    w.svc.record_bank_nature(w.preparer, w.company, tax["id"], NatureAnswer(expected_revision=tax["revision"], value="vat"))
+    login(client, w.owner.username)
+    base = f"/api/companies/{w.company}/owner"
+    page = client.get(base + "/money").json()
+    taxes, rows = page["taxes"], {r["name"]: r for r in page["taxes"]["rows"]}
+    assert (taxes["paid"], rows["부가세"]["paid"], [p["id"] for p in taxes["payments"]]) == (300, 300, [tax["id"]])
+    assert sum(d["due"] for name in ("법인세", "법인지방소득세") for d in rows[name]["dues"]) == page["corporate_tax"]["total"]
+    assert rows["부가세"]["dues"][0]["due"] == page["vat"]["due"]
+    ask = lambda q: client.post(base + "/ask", json={"question": q}).json()["figures"][0]["amount"]
+    assert (ask("올해 세금 얼마 냈어?"), ask("앞으로 낼 세금 얼마야?")) == (taxes["paid"], taxes["due"])
+
+
+def test_a_new_year_without_rates_keeps_the_tax_of_the_year_before(client: TestClient, w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    login(client, w.owner.username)
+    path = f"/api/companies/{w.company}/owner/money"
+    old = client.get(path).json()["corporate_tax"]["total"]
+    monkeypatch.setattr("price.insight_routes.today", lambda: date(2027, 1, 5))
+    dues = [d["due"] for r in client.get(path).json()["taxes"]["rows"] if r["name"] in ("법인세", "법인지방소득세") for d in r["dues"]]
+    assert old > 0 and sum(d for d in dues if d is not None) == old and None in dues
