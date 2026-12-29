@@ -457,6 +457,18 @@ def test_a_quarter_still_running_has_its_later_months_too(books: Row) -> None:
     assert "2027-03-31까지" in said and "2027-04-30까지" not in said
 
 
+@pytest.mark.parametrize("question,day,days", [
+    ("이번 분기에 낼 세금 얼마야?", (2026, 3, 31), []), ("이번 달에 낼 세금 얼마야?", (2026, 3, 31), []), ("상반기에 낼 세금 얼마야?", (2026, 3, 31), ["2026-04-27"]),
+    ("1분기에 낼 세금 얼마야?", (2026, 5, 31), []), ("1분기에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31"]), ("다음 분기에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31"]),
+    ("다음 달에 낼 세금 얼마야?", (2026, 3, 31), ["2026-04-27"]), ("내년에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31", "2027-04-30"]), ("내년 3월에 낼 세금 얼마야?", (2026, 12, 31), ["2027-03-31"]),
+    ("작년에 낼 세금 얼마야?", (2027, 1, 5), ["2026-04-27"]), ("올해 3월에 낼 세금 얼마야?", (2026, 12, 31), []), ("3월까지 낼 세금 얼마야?", (2026, 12, 31), ["2026-04-27", "2027-03-31"]),
+])
+def test_tax_due_within_the_time_asked_about(books: Row, question: str, day: tuple, days: list) -> None:
+    due = [t for t in tax_schedule(books, date(*day), late=True) if t["date"] in days]
+    said = answer(question, books, date(*day))
+    assert len(due) == len(days) and said["figures"][0]["amount"] == sum(t["amount"] for t in due), said["text"]
+
+
 @pytest.mark.parametrize("question", ["1월 세금 얼마야?", "이번 달 세금 얼마야?"])
 def test_january_by_itself_is_what_was_paid_in_it(books: Row, question: str) -> None:
     paid = dict(id="h", kind="bank", direction="payment", counterparty="국고", event_date="2027-01-03", gross=30, bank_nature={"value": "withholding_tax"})
@@ -486,3 +498,11 @@ def test_the_nearest_january_is_the_coming_one_in_december(books: Row) -> None:
 def test_books_without_a_row_in_that_month_still_know_what_falls_due(books: Row, month: int) -> None:
     said = answer(f"{month}월에 낼 세금 얼마야?", dict(books, transactions=books["transactions"][:3], facts=[]), date(2026, 12, 31))
     assert said["figures"][0]["amount"] == 0
+
+
+@pytest.mark.parametrize("net,gross,tax", [(9000, 500, 200), (9000, 800, 0)])
+def test_a_payment_of_the_size_of_an_old_vat_is_not_corporate_tax(books: Row, net: int, gross: int, tax: int) -> None:
+    rows = [dict(books["transactions"][0], net=net, tax=gross + tax, gross=net + gross + tax), *([dict(books["transactions"][1])] if tax else []), books["transactions"][2]]
+    pay = dict(id="z", kind="bank", direction="payment", counterparty="세무서", event_date="2027-04-20", gross=gross, bank_nature={"value": "other_tax"})
+    left = lambda rows: {t["label"]: t["amount"] for t in tax_schedule(dict(books, transactions=rows), date(2027, 4, 20), late=True)}
+    assert left(rows)["부가세"] == gross and left([*rows, pay]) == left(rows)
