@@ -65,11 +65,15 @@ def _by_place(said: str) -> str | None:
     return None if _OTHER_TAX.search(said) else next((label for label, payee in _PAID_TO.items() if payee.search(said)), None)
 
 
-def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tuple[int, list[str]]:
-    """What is left of a corporate tax after the payments the bank shows this year, early or in parts, and those rows."""
-    paid, shown = 0, []
+def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date, vat: list[Row]) -> tuple[int, list[str]]:
+    """What is left of a corporate tax after the payments the bank shows this year, early or in parts, and those rows.
+
+    The law lets a company pay in two parts, at least half on the day and the rest within two months. A payment
+    without a name to whoever collects this tax is such a part only if it fits that, and is no VAT of that time.
+    """
+    paid, shown, parts = 0, [], 0
     linked = {a["bank_id"] for a in books["allocations"] if not a.get("released_by")}
-    for t in books["transactions"]:
+    for t in sorted(books["transactions"], key=lambda t: t["event_date"]):
         # The interim payment of August is of the same tax, though it left the bank in the year before its day.
         interim = label == "법인세" and f"{int(due[:4]) - 1}-07-01" <= t["event_date"] < f"{due[:4]}-01-01"
         if t["kind"] != "bank" or t["direction"] != "payment" or t.get("state") == "CANCELLED" or not (interim or f"{due[:4]}-01-01" <= t["event_date"]) or t["event_date"] > as_of.isoformat():
@@ -78,15 +82,18 @@ def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tup
         if t["id"] in linked or value not in (None, "unknown", "other_tax", "corporate_tax"):
             continue  # Money for an invoice, whatever its memo says.
         said = " ".join([t["counterparty"], t.get("memo") or "", *(books["identities"].get(t["id"], {}).get("names") or [])])
-        named = _names_tax(said, label, value)
-        by_size = (value in ("other_tax", "corporate_tax") and abs(t["gross"] - t.get("bank_fee", 0) - amount) * 10 <= amount and not any(_names_tax(said, k, value) for k in ("법인세", "법인지방소득세"))
-                   and (date.fromisoformat(due) - date.fromisoformat(t["event_date"])).days <= 45)
-        unnamed, place = value in ("other_tax", "corporate_tax") and not any(_names_tax(said, k, value) for k in _PAID_TO), _by_place(said)
-        # In parts up to two months after its day.
-        by_place = unnamed and place == label and -45 <= (date.fromisoformat(t["event_date"]) - date.fromisoformat(due)).days <= 62
-        if named or by_place or by_size and place in (None, label) and not interim:
-            paid += t["gross"] - t.get("bank_fee", 0)
-            shown.append(t["id"])
+        gross, late = t["gross"] - t.get("bank_fee", 0), (date.fromisoformat(t["event_date"]) - date.fromisoformat(due)).days
+        if not (named := _names_tax(said, label, value)):
+            if interim or value not in ("other_tax", "corporate_tax") or any(_names_tax(said, k, value) for k in _PAID_TO) or _by_place(said) not in (None, label):
+                continue
+            whole = late >= -45 and abs(gross - amount) * 10 <= amount
+            half = (_by_place(said) == label and -45 <= late <= 62 and (parts or gross * 10 >= amount * 4) and (parts + gross) * 10 <= amount * 11
+                    and not any(q["due"] > 0 and abs(gross - q["due"]) * 10 <= q["due"] and abs((date.fromisoformat(t["event_date"]) - date.fromisoformat(q["due_on"])).days) <= 45 for q in vat))
+            if not whole and not half:
+                continue
+            parts += gross
+        paid += gross
+        shown.append(t["id"])
     left = amount - paid
     return left if left * 10 > amount else 0, shown  # What was filed differs a little from the estimate.
 
@@ -117,7 +124,7 @@ def tax_schedule(books: Row, as_of: date, settled: bool = False, late: bool = Fa
 
     With settled, also those the bank shows as paid: zero, with the payments as proof. With late, also those of long ago.
     """
-    dues = []
+    dues, vat = [], vat_dues(books, as_of)
     for year in (as_of.year - 1, as_of.year):
         report = provisional.statement(books, date(year, 1, 1), min(as_of, date(year, 12, 31)), as_of)
         for q in report["vat"]["quarters"]:
@@ -131,7 +138,7 @@ def tax_schedule(books: Row, as_of: date, settled: bool = False, late: bool = Fa
         if tax["total"]:
             for key, label, amount in (("due_on", "법인세", tax["total"] - tax["local"]),
                                        ("local_due_on", "법인지방소득세", tax["local"])):
-                amount, shown = _tax_left(books, label, amount, tax[key], as_of) if amount and tax[key] else (0, [])
+                amount, shown = _tax_left(books, label, amount, tax[key], as_of, vat) if amount and tax[key] else (0, [])
                 if amount or settled and shown:  # Unpaid on its day it is late, not gone.
                     dues.append(dict(date=tax[key], label=label, amount=amount,
                                      ids=[*tax["ids"], *shown] if amount else shown, status=tax["status"], paid=shown))
@@ -940,7 +947,7 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
                         else f" 계산서가 오지 않은 비용 {amount:,}원은 넣지 않은 금액입니다.")
             ids += [i for ident, _, bills in told for i in (ident, *bills)]
         return show(f"{party} {'받을 돈' if intent == 'receivable' else '줄 돈'}".strip(), total_owed, ids)
-    if not snap["transactions"] and not snap["facts"] and not facts and not books["card_uses"]:
+    if not taxes and not snap["transactions"] and not snap["facts"] and not facts and not books["card_uses"]:
         return stop("장부에 아직 기록이 없어요.")
     if intent == "vat":
         named = _PART.search(q)
@@ -997,7 +1004,8 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
                 when_due = f"{months[0]}월에" if len(months) == 1 else f"{months[0]}~{months[-1]}월에"
                 undated = "".join(f" {t['name']} {t['due']:,}원은 기한이 적혀 있지 않아 넣지 않았습니다." for t in ahead if t["due"] and not t["due_on"])
                 ahead = [t for t in ahead if t["due_on"] and int(t["due_on"][5:7]) in months]
-                near = {m: min(t["due_on"][:7] for t in ahead if int(t["due_on"][5:7]) == m) for m in {int(t["due_on"][5:7]) for t in ahead}}
+                far = lambda t: abs((date.fromisoformat(t["due_on"]) - as_of).days)
+                near = {int(t["due_on"][5:7]): t["due_on"][:7] for t in sorted(ahead, key=far, reverse=True)}
                 ahead = [t for t in ahead if t["due_on"][:7] == near[int(t["due_on"][5:7])]]  # April is the nearest April with something to pay.
             owed, total_due = [t for t in ahead if (t["due"] or 0) > 0], tax_total(ahead)
             left = show(f"{when_due} 낼 {called}", total_due, [i for t in owed for i in t["ids"]], f"계산서와 카드 기록이 아직 없어서 앞으로 낼 {called} 금액을 알 수 없어요.")
