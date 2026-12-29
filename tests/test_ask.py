@@ -334,3 +334,43 @@ def test_corporate_tax_long_overdue_is_still_to_pay(books: Row, day: date) -> No
 @pytest.mark.parametrize("question,intent", [("미리 낸 세금 말고 예상 법인세 얼마야?", "corporate_tax"), ("기존에 낸 돈을 감안해 예상 법인세 알려줘", "corporate_tax"), ("올해 낸 법인세와 앞으로 낼 법인세 얼마야?", "taxes")])
 def test_the_expected_corporate_tax_stays_a_question_of_its_own(taxed: Row, question: str, intent: str) -> None:
     assert answer(question, taxed, TODAY)["intent"] == intent
+
+
+@pytest.mark.parametrize("tax", ["원천세", "원천징수세", "지방소득세"])
+@pytest.mark.parametrize("form", ["{}는?", "{} 얼마야?", "{} 얼마 남았어?", "{} 얼마나 남았어?", "남은 {} 얼마야?", "올해 {} 얼마 남았어?"])
+def test_a_named_tax_is_read_in_every_form(taxed: Row, tax: str, form: str) -> None:
+    said = {f["label"]: f["amount"] for f in answer(form.format(tax), taxed, TODAY)["figures"]}
+    left = 100 if "원천" in tax else next(t["amount"] for t in tax_schedule(taxed, TODAY) if t["label"] == "법인지방소득세")
+    assert next(v for k, v in said.items() if k.startswith("앞으로 낼")) == left
+
+
+@pytest.mark.parametrize("tax", ["법인세", "부가세"])
+def test_what_is_left_of_a_named_tax_is_not_the_profit(taxed: Row, tax: str) -> None:
+    due = sum(t["amount"] for t in tax_schedule(taxed, TODAY) if (t["label"] == "부가세") == (tax == "부가세"))
+    assert answer(f"{tax} 얼마 남았어?", taxed, TODAY)["figures"][0]["amount"] == due
+
+
+def test_a_corporate_tax_known_by_its_size_is_paid_under_its_name(books: Row) -> None:
+    day = date(2027, 3, 26)
+    due = next(t["amount"] for t in tax_schedule(books, day) if t["label"] == "법인세")
+    paid = dict(books, transactions=[*books["transactions"], dict(id="z", kind="bank", direction="payment", counterparty="국세청", event_date="2027-03-20", gross=due, bank_nature={"value": "other_tax"})])
+    assert answer("올해 법인세 얼마 냈어?", paid, day)["figures"][0]["amount"] == due
+    said = answer("앞으로 낼 세금 얼마야?", paid, day)["text"]
+    assert "법인세 " + f"{due:,}원(" not in said and "2027년 법인세, 법인지방소득세는" in said
+
+
+@pytest.mark.parametrize("question", ["세금은?", "세금 얼마?", "올해 세금은?"])
+def test_a_bare_word_for_tax_is_told_in_full(taxed: Row, question: str) -> None:
+    assert answer(question, taxed, TODAY)["text"] == answer("올해 세금 얼마야?", taxed, TODAY)["text"]
+
+
+@pytest.mark.parametrize("question", ["법인세 얼마 남았어?", "법인세 얼마 내야 해?", "법인세 안 낸 거 있어?"])
+def test_what_is_still_to_pay_of_corporate_tax_is_less_what_was_paid(books: Row, question: str) -> None:
+    day = date(2027, 3, 26)
+    full = sum(t["amount"] for t in tax_schedule(books, day) if t["label"] != "부가세")
+    part = dict(books, transactions=[*books["transactions"], dict(id="z", kind="bank", direction="payment", counterparty="법인세 납부", event_date="2027-03-20", gross=200, bank_nature={"value": "other_tax"})])
+    assert answer(question, part, day)["figures"][0]["amount"] == full - 200
+
+
+def test_what_is_left_after_costs_and_taxes_is_the_profit(taxed: Row) -> None:
+    assert answer("올해 번 데서 비용이고 세금이고 다 빼면 얼마 남노?", taxed, TODAY)["intent"] == "profit"
