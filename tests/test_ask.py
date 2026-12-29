@@ -440,3 +440,29 @@ def test_a_request_or_an_invoice_is_no_question_about_the_day_of_a_tax(taxed: Ro
     assert answer("이번 원천세 신고도 기한 전에 대신 신고해 줘요.", taxed, TODAY)["status"] == "refused"
     assert answer("이번 달 세금계산서 중 제일 큰 거 언제 끊었어?", taxed, TODAY)["intent"] == "largest"
     assert "앞으로 낼 법인세" in answer("어제 고마웠어 법인세는 얼마쯤 낼 것 같아", taxed, TODAY)["text"]
+
+
+@pytest.mark.parametrize("question", ["1월에 낼 세금 얼마야?", "이번 달에 낼 세금 얼마야?", "1월에 세금 얼마 내야 해?"])
+@pytest.mark.parametrize("day", [date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 31), date(2027, 2, 1)])
+def test_tax_due_in_january_leaves_out_march(books: Row, question: str, day: date) -> None:
+    late = dict(books["transactions"][0], id="d", event_date="2026-12-01")
+    due = {t["date"][5:7]: t["amount"] for t in tax_schedule(dict(books, transactions=[late]), day, late=True) if t["label"] == "부가세"}
+    said = answer(question, dict(books, transactions=[late, *books["transactions"][2:]]), day)
+    assert said["figures"][0]["amount"] == (due["01"] if "이번" not in question or day.month == 1 else 0), said["text"]
+
+
+def test_a_quarter_still_running_has_its_later_months_too(books: Row) -> None:
+    said = answer("이번 분기에 낼 세금 얼마야?", books, date(2027, 1, 5))["text"]
+    assert "2027-03-31까지" in said and "2027-04-30까지" not in said
+
+
+@pytest.mark.parametrize("question", ["1월 세금 얼마야?", "이번 달 세금 얼마야?"])
+def test_january_by_itself_is_what_was_paid_in_it(books: Row, question: str) -> None:
+    paid = dict(id="h", kind="bank", direction="payment", counterparty="국고", event_date="2027-01-03", gross=30, bank_nature={"value": "withholding_tax"})
+    said = answer(question, dict(books, transactions=[*books["transactions"], paid]), date(2027, 1, 5))
+    assert said["figures"][0]["amount"] == 30 and "앞으로" not in said["text"]
+
+
+@pytest.mark.parametrize("question", ["작년 세금과 올해 세금", "올해 세금과 작년 세금 얼마야?", "1월 세금 3월 세금 얼마야?"])
+def test_tax_of_two_periods_is_asked_back(taxed: Row, question: str) -> None:
+    assert answer(question, taxed, TODAY)["figures"] == []

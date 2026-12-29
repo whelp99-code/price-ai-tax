@@ -629,8 +629,23 @@ _TAX_WHEN = re.compile("^(?!.*(?:신고|해줘|해주|대신|환급|돌려))(?:.
 _TAX_DUE = re.compile(rf"낼{_ANY_TAX}|{_ANY_TAX}(?:을|를)?(?:얼마나?)?내야")
 _TAX_REST = re.compile(rf"남은{_ANY_TAX}|{_ANY_TAX}(?:이|가|은|는|도)?(?:아직|얼마나?|더)*남")
 _BARE_TAX = re.compile("(?:올해|금년)?(?:세금|원천세|(?:법인)?지방소득세)(?:은|는|이|가|요)*(?:얼마)?")
-_MUST_PAY = re.compile("내야|낼|안낸|안냈|못낸|못냈|덜낸|납부할|납부해야")
-_UNPAID = re.compile("안낸|안냈|못낸|못냈|덜낸|밀린|내야|낼|납부할|앞으로|예상|남은|남았")
+_MUST_PAY = re.compile("미납|체납|내야|낼|안낸|안냈|못낸|못냈|덜낸|납부할|납부해야")
+_UNPAID = re.compile("미납|체납|안낸|안냈|못낸|못냈|덜낸|밀린|내야|낼|납부할|앞으로|예상|남은|남았")
+
+
+_PART_OF_YEAR = re.compile("[0-9일이삼사오육유칠팔구시십]월(?!급)|(?:이번|요번|지난|저번|다음|이)달|분기|반기")
+_TWO_YEARS_OF_TAX = re.compile(rf"(?P<one>{_SPAN})[^,.?!]{{0,6}}?{_ANY_TAX}\s*(?:{_AND})?\s*(?!(?P=one)){_SPAN}")
+
+
+def _due_months(q: str, asked: tuple[date, date], as_of: date) -> list[int]:
+    """The months a question about tax to pay is about, in their order; also those of a quarter still running."""
+    if "다음분기" in q:
+        return [((as_of.month - 1) // 3 * 3 + 3 + n) % 12 + 1 for n in range(3)]
+    if part := _PART.search(q):
+        begin, close = _part(part, as_of)
+    else:
+        begin, close = max(asked[0], as_of + timedelta(1)) if asked[1] > as_of else asked[0], asked[1]
+    return [(begin.month - 1 + n) % 12 + 1 for n in range((close.year - begin.year) * 12 + close.month - begin.month + 1)]
 
 
 def _taxes_asked(q: str, learned: str | None, side: str) -> tuple[tuple[str, ...], bool, bool]:
@@ -771,7 +786,7 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
     # A sum of everything is not the answer to a question about a part of it, so that is said before any total.
     if (_two_figures(question) or _TAX_BESIDE.search(question) and learned not in ("shortfall", "forecast", "balance")) and not meant:
         return stop("한 번에 한 가지 금액씩 물어봐 주세요.")
-    if _TWO_SPANS.search(question) or _BESIDE.search(question) or _two_periods(question):  # Two periods, joined by a word or only side by side.
+    if _TWO_SPANS.search(question) or _TWO_YEARS_OF_TAX.search(question) or _BESIDE.search(question) or _two_periods(question):  # Two periods, joined by a word or only side by side.
         return stop("한 번에 한 기간씩 물어봐 주세요.")
     printed = lambda t: " ".join([t["counterparty"], t["party"], *(snap["identities"].get(t["id"], {}).get("names") or [])]).lower()
     card_rows = [t for t in snap["bank"] if (t.get("bank_nature") or {}).get("value") in ("card_bill", "card_refund")]
@@ -827,7 +842,8 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
         intent, side, use_name = _MEANS.get(learned, (learned, side if learned in ("top_party", "largest") else learned, use_name if learned in ("top_party", "largest") else ""))
     if not intent:
         return stop("어떤 장부 금액을 찾으시나요?")
-    if taxes_were and not whole_year and not _UNPAID.search(q):
+    part_of_year = bool(_PART_OF_YEAR.search(q)) or not whole_year  # In January the month so far is also the year so far.
+    if taxes_were and part_of_year and not _UNPAID.search(q):
         taxes_left = False  # What is ahead is as of today, not of a month or a year that was asked about.
     if intent == "vat" or taxes and not taxes_were:
         # Tax still to pay does not depend on the month it is paid in.
@@ -859,7 +875,8 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
         return stop("장부에 아직 기록이 없어요.")
     if needs and not any(begun[k] for k in needs) and asked[1].isoformat() < min(begun["카드"]):
         return stop(f"카드 기록은 {min(begun['카드'])}부터 있어서 그 전의 금액은 알 수 없어요.")
-    until, opened = asked[1].isoformat(), min((min(days) for days in begun.values() if days), default="")
+    # What is ahead is of today, whichever month it falls due in.
+    until, opened = (as_of if taxes and not taxes_were else asked[1]).isoformat(), min((min(days) for days in begun.values() if days), default="")
     first, kind = max(((min(begun[k]), k) for k in needs if begun[k]), default=("", ""))
     for k in needs:
         if begun[k] and until < (since := min(begun[k])) and (k == "통장" or intent in ("receivable", "payable") or until < opened or until[:4] < since[:4]):
@@ -975,10 +992,9 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
                 parts[0]["text"] += " " + ", ".join(f"{name} {sum_of(rows):,}원" for name, rows in each) + "입니다."
         if taxes_left:
             when_due, undated = "앞으로", ""
-            if not taxes_were and not whole_year and re.search("내야|낼|납부할", q) and re.search("월|달|분기|반기", q):  # A month was asked about: what falls due in it.
-                begin = max(asked[0], as_of + timedelta(1)) if asked[1] > as_of else asked[0]
-                months = {(begin.month - 1 + n) % 12 + 1 for n in range((asked[1].year - begin.year) * 12 + asked[1].month - begin.month + 1)}
-                when_due = f"{min(months)}월에" if len(months) == 1 else f"{min(months)}~{max(months)}월에"
+            if not taxes_were and re.search("내야|낼|납부할", q) and _PART_OF_YEAR.search(q):  # What falls due in the months asked about.
+                months = _due_months(q, asked, as_of)
+                when_due = f"{months[0]}월에" if len(months) == 1 else f"{months[0]}~{months[-1]}월에"
                 undated = "".join(f" {t['name']} {t['due']:,}원은 기한이 적혀 있지 않아 넣지 않았습니다." for t in ahead if t["due"] and not t["due_on"])
                 ahead = [t for t in ahead if t["due_on"] and int(t["due_on"][5:7]) in months]
                 near = {m: min(t["due_on"][:7] for t in ahead if int(t["due_on"][5:7]) == m) for m in {int(t["due_on"][5:7]) for t in ahead}}
