@@ -374,3 +374,35 @@ def test_what_is_still_to_pay_of_corporate_tax_is_less_what_was_paid(books: Row,
 
 def test_what_is_left_after_costs_and_taxes_is_the_profit(taxed: Row) -> None:
     assert answer("올해 번 데서 비용이고 세금이고 다 빼면 얼마 남노?", taxed, TODAY)["intent"] == "profit"
+
+
+@pytest.mark.parametrize("label,payee,days,parts,counted", [
+    ("법인세", "국고_가상회사", ("2027-03-30", "2027-04-29"), (300, 200), True),
+    ("법인세", "국세청", ("2027-03-20",), (200,), True),
+    ("법인지방소득세", "지방소득세", ("2027-04-20",), (20,), True),
+    ("법인지방소득세", "가나도다라시(가상회사", ("2027-04-20",), (20,), True),
+    ("법인지방소득세", "다라시청 자동차세", ("2027-04-20",), (20,), False),
+    ("법인세", "국고_가상회사", ("2027-01-20",), (200,), False),
+])
+def test_corporate_tax_paid_in_parts_without_its_name(books: Row, label: str, payee: str, days: tuple, parts: tuple, counted: bool) -> None:
+    today = date(2027, 5, 2)
+    full = next(t["amount"] for t in tax_schedule(books, today, late=True) if t["label"] == label)
+    rows = [dict(id=f"z{n}", kind="bank", direction="payment", counterparty=payee, event_date=day, gross=part, bank_nature={"value": "other_tax"}) for n, (day, part) in enumerate(zip(days, parts))]
+    paid = dict(books, transactions=[*books["transactions"], *rows])
+    left = next(t["amount"] for t in tax_schedule(paid, today, late=True) if t["label"] == label)
+    assert left == full - sum(parts) * counted
+    said = {f["label"]: f["amount"] for f in answer("올해 세금 얼마 냈어?", paid, today)["figures"]}
+    assert said["낸 세금"] == sum(parts)
+    assert answer(f"올해 {label} 얼마 냈어?", paid, today)["figures"][0]["amount"] == sum(parts) * counted
+
+
+@pytest.mark.parametrize("question,amount", [("작년 세금 얼마야?", 40), ("3월 세금 얼마야?", 500), ("2월 원천세 얼마야?", 30)])
+def test_tax_of_a_period_is_what_was_paid_in_it(taxed: Row, question: str, amount: int) -> None:
+    said = answer(question, taxed, TODAY)
+    assert [f["amount"] for f in said["figures"]][0] == amount and "앞으로" not in said["text"]
+
+
+def test_tax_paid_before_the_books_were_opened_is_not_a_plain_zero(taxed: Row) -> None:
+    opened = dict(taxed, facts=[*taxed["facts"], dict(id="o", state="ACTIVE", type="opening_balance", balance_type="cash", party="보통예금", date="2026-01-01", amount=1, supply=1)])
+    assert "2026-01-01부터" in answer("작년 세금 얼마 냈어?", opened, TODAY)["text"]
+    assert "2026-01-01부터" not in answer("올해 세금 얼마 냈어?", opened, TODAY)["text"]

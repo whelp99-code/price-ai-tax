@@ -10,6 +10,7 @@ from .ask_intent import LABELS, known_word, ordinary, understand
 from .ask_scope import DOUBT, PART, names_a_part, partial, unread
 from .bank_entries import PAYMENTS, korean_time, trade_name
 from .calculations import strict_money
+from .labels import TAX_WORK
 from .parties import Directory, Row
 
 
@@ -49,6 +50,22 @@ def vat_back(books: Row, as_of: date) -> list[Row]:
             if q["due"] < 0 and provisional._quarter_end(year, int(q["label"][-1]) - 1).isoformat() >= opened]
 
 
+def _names_tax(said: str, label: str, value: str | None) -> bool:
+    """Whether the bank's text names this corporate tax. Local tax that is not withheld is the company's own."""
+    return cash_forecast.says_tax(said, label) or (label == "법인지방소득세" and value in ("other_tax", "corporate_tax")
+                                                   and "지방소득세" in said and not re.search(TAX_WORK, said))
+
+
+_OTHER_TAX = re.compile("재산세|자동차세|주민세|면허세|등록세|취득세|부동산세|인지세|교육세|거래세|증여세|관세|부가")
+_PAID_TO = {"법인세": re.compile("국고|국세|세무서"), "법인지방소득세": re.compile(r"지방세|위택스|이택스|[가-힣]{2,}(?:시|군|구)(?:청|$|[\s(_])")}
+
+
+def _by_place(said: str, label: str, day: str, due: str) -> bool:
+    """A tax without its name is this one by who got it and when: around its day, in parts up to two months later."""
+    return (not _OTHER_TAX.search(said) and bool(_PAID_TO[label].search(said))
+            and (date.fromisoformat(due) - timedelta(45)).isoformat() <= day <= (date.fromisoformat(due) + timedelta(62)).isoformat())
+
+
 def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tuple[int, list[str]]:
     """What is left of a corporate tax after the payments the bank shows this year, early or in parts, and those rows."""
     paid, shown = 0, []
@@ -62,10 +79,11 @@ def _tax_left(books: Row, label: str, amount: int, due: str, as_of: date) -> tup
         if t["id"] in linked or value not in (None, "unknown", "other_tax", "corporate_tax"):
             continue  # Money for an invoice, whatever its memo says.
         said = " ".join([t["counterparty"], t.get("memo") or "", *(books["identities"].get(t["id"], {}).get("names") or [])])
-        named = cash_forecast.says_tax(said, label)
-        by_size = (value in ("other_tax", "corporate_tax") and abs(t["gross"] - t.get("bank_fee", 0) - amount) * 10 <= amount and not any(cash_forecast.says_tax(said, k) for k in ("법인세", "법인지방소득세"))
+        named = _names_tax(said, label, value)
+        by_size = (value in ("other_tax", "corporate_tax") and abs(t["gross"] - t.get("bank_fee", 0) - amount) * 10 <= amount and not any(_names_tax(said, k, value) for k in ("법인세", "법인지방소득세"))
                    and (date.fromisoformat(due) - date.fromisoformat(t["event_date"])).days <= 45)
-        if named or by_size and not interim:
+        by_place = value in ("other_tax", "corporate_tax") and not any(_names_tax(said, k, value) for k in _PAID_TO) and _by_place(said, label, t["event_date"], due)
+        if named or by_place or by_size and not interim:
             paid += t["gross"] - t.get("bank_fee", 0)
             shown.append(t["id"])
     left = amount - paid
@@ -131,7 +149,7 @@ def _tax_name(t: Row, who: Row) -> str | None:
     if value not in (None, "unknown", "other_tax", "corporate_tax"):
         return None
     said = " ".join([t["counterparty"], t.get("memo") or "", *(who.get("names") or [])])
-    named = next((label for label in ("법인지방소득세", "법인세") if cash_forecast.says_tax(said, label)), None)
+    named = next((label for label in ("법인지방소득세", "법인세") if _names_tax(said, label, value)), None)
     return named or {"corporate_tax": "법인세", "other_tax": "그 밖의 세금"}.get(value or "")
 
 
@@ -145,8 +163,8 @@ def taxes_paid(snapshot: Row, first: str) -> dict[str, list[Row]]:
     return paid
 
 
-def known_by_size(paid: dict[str, list[Row]], schedule: list[Row]) -> dict[str, list[Row]]:
-    """A payment without a name that the schedule took for a corporate tax, because of its amount and day, is that tax here too."""
+def named_as_scheduled(paid: dict[str, list[Row]], schedule: list[Row]) -> dict[str, list[Row]]:
+    """A payment without a name that the schedule took for a corporate tax, by its amount, payee and day, is that tax here too."""
     whose = {ident: t["label"] for t in schedule for ident in t.get("paid", ())}
     named: dict[str, list[Row]] = {name: [] for name in TAXES}
     for name, rows in paid.items():
@@ -802,6 +820,8 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
         intent, side, use_name = _MEANS.get(learned, (learned, side if learned in ("top_party", "largest") else learned, use_name if learned in ("top_party", "largest") else ""))
     if not intent:
         return stop("어떤 장부 금액을 찾으시나요?")
+    if taxes_were and not whole_year and not _UNPAID.search(q):
+        taxes_left = False  # What is ahead is as of today, not of a month or a year that was asked about.
     if intent == "vat" or taxes and not taxes_were:
         # Tax still to pay does not depend on the month it is paid in.
         start, end = as_of if taxes else as_of.replace(month=1, day=1), as_of
@@ -931,8 +951,10 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
             return shown
     if taxes:
         paid, ahead = taxes_paid(snap, period["start"]), []
+        if taxes_were and period["start"] < (opened := _opened(books)):
+            caution += f" 장부는 {opened}부터라서 그 전에 낸 세금은 다 들어 있지 않습니다."
         schedule = tax_schedule(books, as_of, settled=True, late=True) if taxes_left or paid["그 밖의 세금"] else []
-        paid = {name: rows for name, rows in known_by_size(paid, schedule).items() if name in taxes}
+        paid = {name: rows for name, rows in named_as_scheduled(paid, schedule).items() if name in taxes}
         if taxes_left:
             corporate = provisional.statement(books, date(as_of.year, 1, 1), date(as_of.year, 12, 31))["corporate_tax"]
             ahead = [t for t in taxes_ahead(books, as_of, schedule, [*vat_dues(books, as_of), *vat_back(books, as_of)], corporate) if t["name"] in taxes]
