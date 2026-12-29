@@ -532,3 +532,25 @@ def test_every_way_to_say_paid_or_unpaid_tax(taxed: Row, words: list, left: bool
 def test_last_year_without_rates_is_unknown_and_not_nothing(books: Row) -> None:
     old = dict(books, transactions=[dict(books["transactions"][0], event_date="2025-06-01"), dict(books["transactions"][2], event_date="2026-01-05")], facts=[])
     assert answer("법인세 얼마 남았어?", old, TODAY)["figures"] == [] and "2025년 법인세, 법인지방소득세는" in answer("앞으로 낼 세금 얼마야?", old, TODAY)["text"]
+
+
+@pytest.mark.parametrize("question,year", [("작년 세금 얼마 남았어?", 2026), ("작년 남은 세금", 2026), ("작년 밀린 세금", 2026), ("작년에 밀린 세금은?", 2026), ("작년 미납 세금 얼마야?", 2026)])
+def test_what_is_left_of_last_year_is_the_tax_on_that_year(books: Row, question: str, year: int) -> None:
+    more = dict(books, transactions=[*books["transactions"], dict(books["transactions"][0], id="n", event_date="2027-02-01", net=500, tax=50, gross=550)])
+    all_due = sum(t["amount"] for t in tax_schedule(more, date(2027, 2, 10), late=True))
+    said = answer(question, more, date(2027, 2, 10))
+    assert said["figures"][0]["amount"] == all_due - 50 and f"{year}년분" in said["text"], said["text"]
+
+
+@pytest.mark.parametrize("question,amount", [("나머지 세금 얼마 남았어?", 1578), ("소득세 얼마 남았어?", 100), ("근로소득세 얼마 냈어?", 30), ("3월 세금 얼마 남았어?", 611)])
+def test_more_words_for_what_is_left(taxed: Row, question: str, amount: int) -> None:
+    march = {t["label"]: t["amount"] for t in tax_schedule(taxed, TODAY, late=True)}["법인세"]
+    assert answer(question, taxed, TODAY)["figures"][0]["amount"] == (march if "3월" in question else amount)
+
+
+def test_a_payment_like_tax_without_an_answer_is_told_and_not_counted(taxed: Row) -> None:
+    more = dict(taxed, transactions=[*taxed["transactions"], dict(id="u", kind="bank", direction="payment", counterparty="국고_가상회사", event_date="2026-03-15", gross=77),
+                                     dict(id="n", kind="bank", direction="payment", counterparty="세무사 부가세 신고대행", event_date="2026-03-16", gross=99)])
+    said = answer("올해 세금 얼마 냈어?", more, TODAY)
+    assert said["figures"][0]["amount"] == 1230 and "아직 답하지 않으신 출금 77원" in said["text"]
+    assert "아직 답하지" not in answer("올해 세금 얼마 냈어?", taxed, TODAY)["text"]

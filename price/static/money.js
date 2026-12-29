@@ -94,6 +94,7 @@
     }
     if (range) node.append(element('p', `법인세와 법인지방소득세는 용도를 모르는 지출에 따라 합쳐서 ${won(range.low)}에서 ${won(range.high)} 사이입니다.`, 'muted'));
     if (taxes.rows.some(row => row.dues.some(item => item.due < 0))) node.append(element('p', '돌려받을 돈은 들어올 날을 몰라 합계와 예상 잔액에 넣지 않았습니다.', 'muted'));
+    if (taxes.unanswered) node.append(element('p', `세금으로 보이지만 용도를 아직 답하지 않으신 출금 ${won(taxes.unanswered)}은 낸 돈에 넣지 않았습니다. 답해 주시면 낼 돈에서 빠집니다.`, 'muted'));
     if (taxes.refunded) node.append(element('p', `올해 돌려받은 세금 ${won(taxes.refunded)}은 낸 돈에서 빼지 않았습니다.`, 'muted'));
     if (taxes.insurance) node.append(element('p', `4대 보험으로 올해 낸 ${won(taxes.insurance)}은 세금이 아니어서 넣지 않았습니다.`, 'muted'));
     return node;

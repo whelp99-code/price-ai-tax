@@ -98,6 +98,7 @@ def _taxes(as_of: date, snapshot: dict, schedule: list[dict], ahead: list[dict],
     payments = [dict(id=t["id"], name=name, date=t["event_date"], amount=t["gross"]) for name in ask.TAXES for t in paid[name]]
     return dict(paid=sum(p["amount"] for p in payments) if bank else None, due=ask.tax_total(ahead),
                 rows=rows, payments=sorted(payments, key=lambda p: p["date"]),
+                unanswered=sum(t["gross"] for t in ask.taxes_unanswered(snapshot, first, {p["id"] for p in payments})),
                 refunded=sum(t["gross"] for t in year if t["direction"] == "receipt" and nature(t) == "tax_refund"),
                 insurance=sum(t["gross"] - t.get("bank_fee", 0) for t in year if t["direction"] == "payment" and nature(t) == "social_insurance") if bank else None)
 
