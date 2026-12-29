@@ -71,7 +71,7 @@ def money(books: dict, as_of: date) -> dict:
         if not has["통장"]:
             year = dict(year, revenue=None, profit=None, range=None)
             tax = dict(tax, total=None, range=None)
-    taxes_year = _taxes(as_of, snapshot, schedule, ask.taxes_ahead(books, as_of, schedule, dues, year["corporate_tax"]), bool(has["통장"]))
+    taxes_year = _taxes(as_of, snapshot, schedule, ask.taxes_ahead(books, as_of, schedule, dues), bool(has["통장"]))
     return dict(as_of=as_of.isoformat(), balance=ahead["start"]["balance"], balance_on=max([t["event_date"] for t in snapshot["bank"]] + [f["date"] for f in snapshot["facts"] if f["type"] == "opening_balance" and f["balance_type"] == "cash"], default=None), reason=ahead["reason"],
                 cards_until=max((u["usedDate"] for u in books["card_uses"]), default=None),
                 points=ahead["points"], shortfall=ahead["shortfall"],
@@ -91,7 +91,7 @@ def _taxes(as_of: date, snapshot: dict, schedule: list[dict], ahead: list[dict],
     first = f"{as_of.year}-01-01"
     paid = ask.named_as_scheduled(ask.taxes_paid(snapshot, first), schedule)
     rows = [dict(name=name, paid=sum(t["gross"] for t in paid[name]) if bank else None,
-                 dues=[dict(due=t["due"], due_on=t["due_on"]) for t in ahead if t["name"] == name])
+                 dues=[dict(due=t["due"], due_on=t["due_on"], year=t.get("year")) for t in ahead if t["name"] == name])
             for name in ask.TAXES if name != "그 밖의 세금" or paid[name]]
     nature = lambda t: (t.get("bank_nature") or {}).get("value")
     year = [t for t in snapshot["transactions"] if t["kind"] == "bank" and t["event_date"] >= first]

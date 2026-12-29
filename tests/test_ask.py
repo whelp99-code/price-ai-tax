@@ -506,3 +506,29 @@ def test_a_payment_of_the_size_of_an_old_vat_is_not_corporate_tax(books: Row, ne
     pay = dict(id="z", kind="bank", direction="payment", counterparty="세무서", event_date="2027-04-20", gross=gross, bank_nature={"value": "other_tax"})
     left = lambda rows: {t["label"]: t["amount"] for t in tax_schedule(dict(books, transactions=rows), date(2027, 4, 20), late=True)}
     assert left(rows)["부가세"] == gross and left([*rows, pay]) == left(rows)
+
+
+LEFT = ["밀린", "미납", "체납된", "안 낸", "덜 낸", "남은", "앞으로 낼", "낼", "내야 할", "납부해야 할"]
+GONE = ["낸", "이미 낸", "이미 납부한", "납부한", "지금까지 낸", "빠져나간"]
+
+
+@pytest.mark.parametrize("words,left", [(LEFT, True), (GONE, False)])
+@pytest.mark.parametrize("tax", ["세금", "원천세", "지방소득세", "법인세", "부가세", "그 밖의 세금"])
+def test_every_way_to_say_paid_or_unpaid_tax(taxed: Row, words: list, left: bool, tax: str) -> None:
+    """The same amount as the rows of the table, whatever words are around the tax."""
+    other = dict(id="g", kind="bank", direction="payment", counterparty="강남구청", event_date="2026-03-15", gross=25, bank_nature={"value": "other_tax"})
+    said = dict(taxed, transactions=[*taxed["transactions"], other])
+    if left and tax == "그 밖의 세금":
+        return  # Nothing is known of what is still to pay of these.
+    due = {k: sum(t["amount"] for t in tax_schedule(said, TODAY, late=True) if t["label"] == k) for k in ("부가세", "법인세", "법인지방소득세")} | {"원천세": 100}
+    gone = {"부가세": 700, "원천세": 30, "법인세": 500, "법인지방소득세": 0, "그 밖의 세금": 25}
+    parts = {"세금": list(gone), "법인세": ["법인세", "법인지방소득세"], "지방소득세": ["법인지방소득세"]}.get(tax, [tax])
+    want = sum((due if left else gone).get(k, 0) for k in parts)
+    wrong = {q: r["text"] for w in words for e in ("", ("는?" if tax.endswith("세") else "은?"), " 얼마야?", " 알려줘")
+             if not (r := answer(q := f"{w} {tax}{e}", said, TODAY))["figures"] or r["figures"][0]["amount"] != want}
+    assert not wrong
+
+
+def test_last_year_without_rates_is_unknown_and_not_nothing(books: Row) -> None:
+    old = dict(books, transactions=[dict(books["transactions"][0], event_date="2025-06-01"), dict(books["transactions"][2], event_date="2026-01-05")], facts=[])
+    assert answer("법인세 얼마 남았어?", old, TODAY)["figures"] == [] and "2025년 법인세, 법인지방소득세는" in answer("앞으로 낼 세금 얼마야?", old, TODAY)["text"]

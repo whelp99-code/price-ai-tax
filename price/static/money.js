@@ -74,7 +74,7 @@
         const back = item.due !== null && item.due < 0;
         left.append(element('span', won(back ? -item.due : item.due), 'amount'));
         if (back) left.append(element('small', '돌려받을 돈'));
-        left.append(element('small', item.due === null ? (row.dues.length > 1 ? '올해 몫은 아직 계산 못 함' : '아직 계산 못 함') : !item.due_on ? '적어 둔 예상 금액'
+        left.append(element('small', item.due === null ? (item.year ? item.year + '년 몫은 ' : '') + '아직 계산 못 함' : !item.due_on ? '적어 둔 예상 금액'
           : until(item.due_on) + (back ? '까지 신고' : item.due_on < data.as_of ? '까지였음' : '까지')));
       }
       if (!row.dues.length) left.append(element('span', '없음', 'muted'));
