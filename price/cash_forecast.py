@@ -34,7 +34,7 @@ def _snapshot(books: Row, cut: date, *, replay: bool = False, cash_only: bool = 
     ids = {t["id"] for t in rows}
     # A replay also keeps what was still standing on the day and was withdrawn or settled only later.
     standing = lambda f: f.get("state", "ACTIVE") == "ACTIVE" or replay and local_day(f.get("updated_at")) > day
-    facts = [f for f in books.get("facts", []) if standing(f)
+    facts = [f for f in books.get("facts", []) if standing(f) and not f.get("void")
              and known(f.get("said_at"))
              and (f["date"] <= day or f["type"] in PLANS and (not replay or f.get("said_at")))]
     links = [a for a in books.get("allocations", []) if a["bank_id"] in ids  # Money set aside for a later bill is not free for another.
@@ -250,7 +250,10 @@ def _bill_of(plan: Row, amount: int, snapshot: Row, balances: Row, taken: set[st
     if not named and trade_name(plan["party"]) not in {trade_name(p["party"]) for side in ("receivable", "payable") for p in balances[side]["parties"]}:  # A known company is not another with a longer name.
         named = [i for who, i in new if _alike(who, plan["party"])]
     if not named and not _in_the_books(snapshot, plan["party"]):
-        named = [i for _, i in new]
+        # Two new ones of this amount stay two, also when another plan has taken one of them.
+        alike = [i for p in parties for i in p["invoices"] if i["date"] and i["id"] in arrived and i["id"] not in gone and i["total"] == abs(amount)
+                 and abs((date.fromisoformat(i["date"]) - due).days) <= 30]
+        named = [i for _, i in new] if len(alike) < 2 else []
     named = [i for i in named if i["id"] not in gone] or named[-1:]
     return named[0] if len(named) == 1 else None
 
@@ -297,7 +300,16 @@ def _parts(plan: Row, amount: int, snapshot: Row, used: set[str], paid_for: dict
             continue
         parts.append(t)
         rest -= abs(t["amount"]) - t.get("bank_fee", 0)  # The bank's fee is no part of the price.
-    return parts
+    if parts or _in_the_books(snapshot, plan["party"]):
+        return parts
+    # A plan that names no company is shown by rows of the only payee who got exactly its amount, as one such row would show it.
+    groups = defaultdict(list)
+    for t in snapshot["bank"]:
+        if (t["id"] not in used and t["amount"] * amount > 0 and not paid_for.get(t["id"]) and (t.get("bank_nature") or {}).get("value") in (None, "unknown", "invoice_settlement")
+                and abs((date.fromisoformat(t["event_date"]) - due).days) <= 7 and _since(t, told)):
+            groups[trade_name(t["party"])].append(t)
+    whole = [rows for rows in groups.values() if len(rows) > 1 and sum(abs(t["amount"]) - t.get("bank_fee", 0) for t in rows) == abs(amount)]
+    return whole[0] if len(whole) == 1 else []
 
 
 def _instalments(snapshot: Row, balances: Row, gone: dict[str, str]) -> dict[str, tuple[int, Row, list[str]]]:
@@ -532,6 +544,7 @@ def _project(snapshot: Row, balances: Row | None, as_of: date, days: int, taxes:
                           amount=None if tax["amount"] is None else -strict_money(tax["amount"]), basis="tax", confidence=tax["status"], ids=tax["ids"],
                           why="납부 예정액을 알 수 없어요." if tax["amount"] is None else "제공된 세금 납부 일정"))
     names_tax = lambda f: any(k in trade_name(f["party"]) for k in PLAN_USES)
+    alike = Counter(i["amount"] for i in items if i["basis"] == "invoice")  # Before any plan took its bill: two of one amount stay two.
     gone = taken_back(balances)
     instalments = _instalments(snapshot, balances, gone)
 
@@ -569,10 +582,11 @@ def _project(snapshot: Row, balances: Row | None, as_of: date, days: int, taxes:
                     used.update(t["id"] for t in shares)
                     amount -= sum(t["amount"] + (t.get("bank_fee", 0) if amount < 0 else 0) for t in shares)
                     if not amount:
+                        used.add(f["id"])
                         continue
             linked = f.get("link") and _bill_of(f, amount, snapshot, balances, billed, gone)
             if not linked and (shown := _carried_out(f, amount, snapshot, used, paid_for, by_hand)):
-                used.add(shown)  # On its day, late, or a few days early.
+                used.update([f["id"], shown])  # On its day, late, or a few days early.
                 billed.update(paid_for.get(shown, {}))  # Its invoice cannot stand for another plan.
                 continue
             # Money of this amount that went to another bill is why the plan still stands.
@@ -582,7 +596,7 @@ def _project(snapshot: Row, balances: Row | None, as_of: date, days: int, taxes:
             if bill:
                 billed.add(bill["id"])
                 if bill["open"] <= 0:
-                    used.update([bill["id"], *(p["id"] for p in bill["payments"])])  # Paid late or in parts.
+                    used.update([f["id"], bill["id"], *(p["id"] for p in bill["payments"])])  # Paid late or in parts.
                     continue
                 used.update(p["id"] for p in bill["payments"])  # Spent on this plan, though not enough.
                 amount = bill["open"] if amount > 0 else -bill["open"]
@@ -606,7 +620,7 @@ def _project(snapshot: Row, balances: Row | None, as_of: date, days: int, taxes:
         if not matches and not bill and not names_tax(f) and not _in_the_books(snapshot, f["party"]):
             # The plan names no company in the books: the only open bill of that amount is what it is about.
             same = [i for i in items if i["basis"] == "invoice" and i["amount"] == amount]
-            matches = same if len(same) == 1 else []
+            matches = same if len(same) == alike[amount] == 1 else []
         ids, replaces = [f["id"], *(t["id"] for t in shares or ()), *other, *(instalments[f["id"]][2] if f["id"] in instalments else [])], []
         if matches:
             closest = min(matches, key=lambda i: (f.get("link") != i["ids"][0],
@@ -748,7 +762,7 @@ def outlook(books: Row, as_of: date, days: int = 60, taxes: Sequence[Row] = (), 
     snapshot = _snapshot(books, as_of)
     start = _cash(snapshot, as_of)
     if start["balance"] is None:
-        return dict(start=start, points=[], known=[], shortfall=None, uncertain=start["reason"], reason=start["reason"])
+        return dict(start=start, points=[], known=[], shortfall=None, uncertain=start["reason"], reason=start["reason"], carried=[], unplanned=None)
     basis = _basis(snapshot, as_of)
     misses = _misses(books, as_of) if misses is None else misses
     end = (as_of + timedelta(days)).isoformat()
@@ -785,7 +799,26 @@ def outlook(books: Row, as_of: date, days: int = 60, taxes: Sequence[Row] = (), 
         # Nobody knows the order within a day, so only its end counts.
         if balance < 0 and shortfall is None:
             shortfall = dict(date=when, amount=-balance, ids=list(dict.fromkeys(ids)))
-    return dict(start=start, points=points, known=known, carried=plan["carried"], shortfall=shortfall, uncertain=uncertain, reason=None)
+    return dict(start=start, points=points, known=known, carried=plan["carried"], shortfall=shortfall, uncertain=uncertain, reason=None,
+                unplanned=_unplanned(start["balance"], [i for i in schedule if i["date"] <= (as_of + timedelta(HORIZONS[-1])).isoformat()], basis["open"]["payable"], skip, covered))
+
+
+def _unplanned(balance: int, known: list[Row], debts: list[tuple[str, Row]], skip: frozenset[str], covered: Mapping[str, int]) -> Row | None:
+    """What is owed to suppliers without a day to pay it: no shortage counts it, so it is told beside them."""
+    rest = [(i["id"], i["open"] - covered.get(i["id"], 0)) for _, i in debts if i["id"] not in skip and i["open"] > covered.get(i["id"], 0)]
+    if not rest:
+        return None
+    amount, moves = sum(a for _, a in rest), [i["amount"] for i in known]
+    return dict(amount=amount, ids=[i for i, _ in rest], left_now=balance - amount, left_after=None if None in moves else balance + sum(moves) - amount)
+
+
+def debts_said(debts: Row | None) -> str:
+    """One sentence on what the shortage leaves out, the same wherever a shortage is told."""
+    if not debts:
+        return ""
+    left = lambda n: f"{abs(n):,}원 {'모자랍니다' if n < 0 else '남습니다'}"
+    after = "" if debts["left_after"] is None else f". 알려진 일정대로 들어오고 나간 뒤 모두 내면 {left(debts['left_after'])}"
+    return f"모자라는 날 계산에는 지급일을 모르는 줄 돈 {debts['amount']:,}원을 넣지 않았습니다. 지금 통장으로 모두 내면 {left(debts['left_now'])}{after}."
 
 
 def backtest(books: Row, cuts: Sequence[date], horizons: Sequence[int]) -> Row:

@@ -5,7 +5,7 @@ from typing import Sequence
 
 from .bank_entries import trade_name
 from .card_uses import debit_links
-from .cash_forecast import EVERYDAY, _median, _snapshot, forecast, outlook
+from .cash_forecast import EVERYDAY, _median, _snapshot, debts_said, forecast, outlook
 from .labels import Row as LabelRow, propose
 from .parties import Row
 
@@ -68,6 +68,8 @@ def brief(books: Row, as_of: date, taxes: Sequence[Row] = (), misses: dict[int, 
         headline = f"{shortage['date']}에 {shortage['amount']:,}원이 부족할 것으로 보여요."
     elif start["reason"]:
         headline = start["reason"]
+    elif ahead["unplanned"] and ahead["unplanned"]["left_now"] < 0:
+        headline = "지급일을 모르는 줄 돈까지 모두 내면 통장이 모자라요."
     elif unusual or schedule["overdue"] or questions:
         headline = "확인이 필요한 거래가 있어요."
     elif soon:
@@ -75,7 +77,7 @@ def brief(books: Row, as_of: date, taxes: Sequence[Row] = (), misses: dict[int, 
     return dict(date=as_of.isoformat(), balance=start["balance"], ids=start["ids"], reason=start["reason"],
                 status=start["status"], change=sum(m["amount"] for m in moves) if any(t["event_date"] <= yesterday for t in bank) else None,
                 change_ids=[i for m in moves for i in m["ids"]], yesterday=moves, overdue=schedule["overdue"],
-                due_soon=soon, unusual=unusual, questions=questions, shortfall=shortage,
+                due_soon=soon, unplanned=ahead["unplanned"], unusual=unusual, questions=questions, shortfall=shortage,
                 expected=ahead["points"][-1] if ahead["points"] else None, headline=headline)
 
 
@@ -90,6 +92,8 @@ def text(brief: Row) -> str:
     elif point:
         width = "" if point["low"] is None else f" (보통 {point['low']:,}원에서 {point['high']:,}원 사이)"
         lines.append(f"{point['days']}일 뒤 예상 잔액 {point['likely']:,}원{width}")
+    if debts := debts_said(brief["unplanned"]):
+        lines.append(debts)
     for key, title in (("unusual", "주의"), ("overdue", "예정일 지남"), ("due_soon", "일주일 내"),
                        ("questions", "확인 필요"), ("yesterday", "어제")):
         rows = brief[key]

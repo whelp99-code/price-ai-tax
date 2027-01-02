@@ -63,7 +63,7 @@ for (const f of ['step_up', 'owner', 'discrepancies', 'money']) vm.runInContext(
 def test_the_next_login_never_sees_the_last_company_while_loading() -> None:
     script = BROWSER + """
 const money = el('#view-money'); money.id = 'view-money';
-const page = { as_of: '2026-09-20', balance: 12345, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 5000, parties: [{ party: '첫회사고객', total: 5000, invoices: [] }], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 77, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] }, taxes: { paid: 0, due: 0, rows: [], payments: [], refunded: 0, insurance: 0 } };
+const page = { as_of: '2026-09-20', balance: 12345, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 5000, parties: [{ party: '첫회사고객', total: 5000, invoices: [] }], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 77, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] }, taxes: { paid: 0, due: 0, rows: [], payments: [], refunded: 0, insurance: 0 }, plans: [], to_confirm: [], unplanned: null, closing: null };
 const session = id => ({ csrf: id, companies: [{ id, name: id }] });
 (async () => {
   ctx.refresh = async () => {};
@@ -351,16 +351,16 @@ def later(ident: str, net: int, when: str = "2026-12-31", arrived: str = "2026-1
     ([later("i", 400)], 1000, 1),
     ([later("small", 300, "2026-12-22"), later("i", 1000)], 1300, 0),
     ([later("old", 1000, "2026-12-01", "2026-12-02T09:00:00")], 2000, 0),
-    ([later("i", 1000, party="다른고객")], 2000, 1),
-    ([later("old", 500, "2026-12-01", "2026-12-02T09:00:00"), later("i", 1000, party="다른고객")], 2500, 1),
+    ([later("i", 1000, party="다른고객")], 1000, 1),  # Asked about, and counted once until the owner says.
+    ([later("old", 500, "2026-12-01", "2026-12-02T09:00:00"), later("i", 1000, party="다른고객")], 2500, 0),  # The company told is known, and this is another one.
 ])
 def test_an_invoice_that_arrives_later_replaces_what_the_owner_told(bills: list, revenue: int, told: int) -> None:
     known, today = books(*bills, facts=[unbilled("f", 1000)]), date(2026, 12, 31)
     result = provisional.statement(known, *YEAR)
-    assert (result["revenue"], result["profit"], len(result["assumptions"]), result["balance_check"]["difference"]) == (revenue, revenue, told, 0)
+    assert (result["revenue"], result["profit"], len(result["assumptions"] + result["to_confirm"]), result["balance_check"]["difference"]) == (revenue, revenue, told, 0)
     assert answer("올해 매출 얼마야?", known, today)["figures"][0]["amount"] == revenue
     own = revenue - sum(b["net"] for b in bills if b["counterparty"] != "가상고객")
-    assert answer("가상고객 올해 매출 얼마야?", known, today)["figures"][0]["amount"] == own
+    assert sum(f["amount"] for f in answer("가상고객 올해 매출 얼마야?", known, today)["figures"]) == own
 
 
 def test_a_later_supplier_bill_is_one_cost_and_its_vat_counts() -> None:
@@ -442,19 +442,20 @@ def test_a_person_called_by_a_common_syllable_is_not_everybody() -> None:
 
 
 @pytest.mark.parametrize("told,billed,net,revenue,words", [
-    ("한빛 창고 공사", "한빛에너지서비스 주식회사", 1000, 1000, "한 번만"), ("한빛 창고 공사", "한빛에너지서비스 주식회사", 1300, 1300, "한 번만"),
-    ("창고 공사", "한빛에너지서비스 주식회사", 1000, 1000, "한 번만"), ("창고 공사", "한빛에너지서비스 주식회사", 1300, 2300, "두 번 세고"),
+    ("한빛 창고 공사", "한빛에너지서비스 주식회사", 1000, 1000, True), ("한빛 창고 공사", "한빛에너지서비스 주식회사", 1300, 1300, True),
+    ("창고 공사", "한빛에너지서비스 주식회사", 1000, 1000, True), ("창고 공사", "한빛에너지서비스 주식회사", 1300, 1300, True),
+    ("창고 공사", "한빛에너지서비스 주식회사", 1900, 2900, False),
 ])
-def test_an_invoice_under_the_legal_name_is_one_sale_or_a_question(told: str, billed: str, net: int, revenue: int, words: str) -> None:
+def test_an_invoice_under_the_legal_name_is_one_sale_or_a_question(told: str, billed: str, net: int, revenue: int, words: bool) -> None:
     known = books(later("i", net, party=billed), facts=[unbilled("f", 1000, told)])
     result = provisional.statement(known, *YEAR)
-    assert result["revenue"] == revenue and [words in s for s in result["assumptions"]] == [True]
+    assert result["revenue"] == revenue and [q["once"] for q in result["to_confirm"]] == [words]
 
 
 def test_two_jobs_of_one_amount_are_not_paired_by_amount_alone() -> None:
     known = books(later("i", 1000, party="별빛상사"), facts=[unbilled("f", 1000, "창고 공사"), unbilled("g", 1000, "지붕 공사")])
     result = provisional.statement(known, *YEAR)
-    assert result["revenue"] == 3000 and sum("두 번 세고" in s for s in result["assumptions"]) == 2
+    assert result["revenue"] == 2000 and [q["once"] for q in result["to_confirm"]] == [True]  # One of them may be billed, never both.
 
 
 def test_an_old_customers_other_bill_raises_no_doubt() -> None:
@@ -548,7 +549,7 @@ def test_one_customer_sells_as_much_as_the_company_in_every_month(fact: dict, bi
 def test_a_longer_company_name_is_another_company() -> None:
     known = books(later("i", 1000, party="가상고객서비스"), facts=[unbilled("f", 1000)])
     result = provisional.statement(known, *YEAR)
-    assert result["revenue"] == 2000 and "두 번 세고" in result["assumptions"][0]
+    assert result["revenue"] == 1000 and [q["company"] for q in result["to_confirm"]] == ["가상고객서비스"]
     shop = books(row("a", "sale", 1000, party="가상상사"))
     assert answer("가상상사부산 매출 얼마야?", shop, DAY)["figures"] == []
 
@@ -816,7 +817,7 @@ def test_a_word_beside_a_company_is_never_passed_over_in_silence() -> None:
 def test_a_late_answer_never_replaces_the_answer_to_a_newer_question() -> None:
     script = BROWSER + """
 const money = el('#view-money'); money.id = 'view-money';
-const page = { as_of: '2026-09-20', balance: 1, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 0, parties: [], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 0, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] }, taxes: { paid: 0, due: 0, rows: [], payments: [], refunded: 0, insurance: 0 } };
+const page = { as_of: '2026-09-20', balance: 1, balance_on: '2026-09-20', points: [], known: [], receivable: { total: 0, parties: [], told: { amount: 0 } }, payable: { total: 0, parties: [], told: { amount: 0 } }, year: { profit: 0, lines: [], questions: [], assumptions: [] }, corporate_tax: { total: 0 }, vat: { due: 0, later: [] }, taxes: { paid: 0, due: 0, rows: [], payments: [], refunded: 0, insurance: 0 }, plans: [], to_confirm: [], unplanned: null, closing: null };
 const all = n => [n, ...n.children.flatMap(c => c instanceof Node ? all(c) : [])];
 (async () => {
   ctx.refresh = async () => {};
@@ -1122,7 +1123,7 @@ def test_whose_money_it_was_does_not_change_with_the_month_asked_about() -> None
 def test_the_tax_on_the_schedule_is_the_tax_on_the_page() -> None:
     known = books(row("s", "sale", 100_000, "2026-03-01"), row("p", "purchase", 120_000, "2026-03-01"), facts=[CASH, ASSET, unbilled("f", 900_000, "가상고객 창고", "2026-12-20")])
     page = insight_routes.money(known, DAY)["corporate_tax"]["total"]
-    assert page == sum(t["amount"] for t in tax_schedule(known, DAY) if "법인" in t["label"]) > 0
+    assert page == sum(t["amount"] for t in tax_schedule(provisional.as_known(known, DAY), DAY) if "법인" in t["label"]) > 0
 
 
 @pytest.mark.parametrize("order", [1, -1])
@@ -1211,14 +1212,14 @@ def test_a_plan_without_a_company_is_done_by_paying_a_bill_that_came_after_it(na
 
 def test_only_a_bill_of_like_size_is_asked_about_as_told_work() -> None:
     told = [unbilled("f", 1000, "지붕 공사"), dict(id="w", type="accrued_cost", party="직원", date="2026-12-31", supply=1000, state="ACTIVE", note="payroll_expense", said_at="2026-09-15T00:00:00")]
-    said = lambda *bills: provisional.statement(books(*bills, facts=told), *YEAR)["assumptions"]
-    assert any("두 번 세고" in s for s in said(later("i", 1300, party="새고객")))
-    assert not any("두 번 세고" in s for s in said(later("i", 40_000, party="새고객")) + said(dict(later("p", 1300, party="새공급"), direction="purchase")))
+    said = lambda *bills: provisional.statement(books(*bills, facts=told), *YEAR)["to_confirm"]
+    assert said(later("i", 1300, party="새고객"))
+    assert not (said(later("i", 40_000, party="새고객")) + said(dict(later("p", 1300, party="새공급"), direction="purchase")))
 
 
 def test_what_a_bill_holds_beyond_the_told_work_is_said() -> None:
-    said = provisional.statement(books(later("i", 1300, party="한빛에너지서비스"), facts=[unbilled("f", 1000, "한빛 창고")]), *YEAR)["assumptions"]
-    assert any("300원 더 많아" in s for s in said)
+    said = provisional.statement(books(later("i", 1300, party="한빛에너지서비스"), facts=[unbilled("f", 1000, "한빛 창고")]), *YEAR)["to_confirm"]
+    assert [(q["net"], q["supply"]) for q in said] == [(1300, 1000)]
 
 
 def test_an_overdue_vat_is_not_hidden_by_the_next_one() -> None:
@@ -2266,3 +2267,20 @@ def test_a_deposit_is_found_beside_an_older_invoice_of_another_amount() -> None:
     sent = [row("b0", "payment", 50_000, "2026-03-01", "가상상사", "invoice_settlement"), row("b1", "payment", 60_000, "2026-03-20", "가상상사", "invoice_settlement")]
     lines = {i["id"]: i["open"] for p in open_balances([*bills, *sent], [], DAY, [])["payable"]["parties"] for i in p["invoices"]}
     assert lines == {"old": 300_000, "new": 0}
+
+
+@pytest.mark.parametrize("day,months", [(date(2026, 9, 1), 1), (date(2026, 11, 30), 3), (date(2026, 12, 30), 4), (date(2027, 2, 1), 2)])
+def test_equipment_costs_only_the_months_gone_by(day: date, months: int) -> None:
+    asset = dict(ASSET, start_date="2026-09-01", date="2026-09-01")
+    known = provisional.as_known(books(row("p", "purchase", 120_000, "2026-09-01"), facts=[CASH, asset]), day)
+    lines = lambda result: next((l["amount"] for l in result["lines"] if l["code"] == "depreciation_expense"), 0)
+    year = date(day.year, 1, 1), date(day.year, 12, 31)
+    whole = lines(provisional.statement({k: v for k, v in known.items() if k != "as_of"}, *year))
+    assert 0 < whole and lines(provisional.statement(known, *year)) == whole * months // (4 if day.year == 2026 else 12)
+
+
+def test_a_short_company_name_is_not_another_company_s_invoice() -> None:
+    old = dict(row("a", "sale", 500, "2026-09-01", party="한빛에너지"), created_at="2026-09-01T01:00:00+00:00")
+    known = books(old, later("i", 1200, party="다른손님"), facts=[unbilled("f", 1000, "한빛 창고")])
+    result = provisional.statement(known, *YEAR)
+    assert result["revenue"] == 2700 and [(q["company"], q["once"]) for q in result["to_confirm"]] == [("다른손님", False)]
