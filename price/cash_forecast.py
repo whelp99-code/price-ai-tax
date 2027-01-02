@@ -300,7 +300,16 @@ def _parts(plan: Row, amount: int, snapshot: Row, used: set[str], paid_for: dict
             continue
         parts.append(t)
         rest -= abs(t["amount"]) - t.get("bank_fee", 0)  # The bank's fee is no part of the price.
-    return parts
+    if parts or _in_the_books(snapshot, plan["party"]):
+        return parts
+    # A plan that names no company is shown by rows of the only payee who got exactly its amount, as one such row would show it.
+    groups = defaultdict(list)
+    for t in snapshot["bank"]:
+        if (t["id"] not in used and t["amount"] * amount > 0 and not paid_for.get(t["id"]) and (t.get("bank_nature") or {}).get("value") in (None, "unknown", "invoice_settlement")
+                and abs((date.fromisoformat(t["event_date"]) - due).days) <= 7 and _since(t, told)):
+            groups[trade_name(t["party"])].append(t)
+    whole = [rows for rows in groups.values() if len(rows) > 1 and sum(abs(t["amount"]) - t.get("bank_fee", 0) for t in rows) == abs(amount)]
+    return whole[0] if len(whole) == 1 else []
 
 
 def _instalments(snapshot: Row, balances: Row, gone: dict[str, str]) -> dict[str, tuple[int, Row, list[str]]]:
@@ -573,6 +582,7 @@ def _project(snapshot: Row, balances: Row | None, as_of: date, days: int, taxes:
                     used.update(t["id"] for t in shares)
                     amount -= sum(t["amount"] + (t.get("bank_fee", 0) if amount < 0 else 0) for t in shares)
                     if not amount:
+                        used.add(f["id"])
                         continue
             linked = f.get("link") and _bill_of(f, amount, snapshot, balances, billed, gone)
             if not linked and (shown := _carried_out(f, amount, snapshot, used, paid_for, by_hand)):
@@ -807,7 +817,7 @@ def debts_said(debts: Row | None) -> str:
     if not debts:
         return ""
     left = lambda n: f"{abs(n):,}원 {'모자랍니다' if n < 0 else '남습니다'}"
-    after = "" if debts["left_after"] is None else f", 알려진 일정대로 들어오고 나간 뒤 모두 내면 {left(debts['left_after'])}"
+    after = "" if debts["left_after"] is None else f". 알려진 일정대로 들어오고 나간 뒤 모두 내면 {left(debts['left_after'])}"
     return f"모자라는 날 계산에는 지급일을 모르는 줄 돈 {debts['amount']:,}원을 넣지 않았습니다. 지금 통장으로 모두 내면 {left(debts['left_now'])}{after}."
 
 

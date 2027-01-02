@@ -304,3 +304,20 @@ def test_a_plan_whose_money_moved_is_done(client: TestClient, w: World) -> None:
     w.svc.record_bank_nature(w.preparer, w.company, paid["id"], NatureAnswer(expected_revision=paid["revision"], value="invoice_settlement"))
     page = page_of(client, w)
     assert [p["done"] for p in page["plans"]] == [True] and not [i for i in page["known"] if i["party"] == "공급사"]
+
+
+@pytest.mark.parametrize("plan,payees,amounts,left", [
+    ("공급사", ("공급사", "공급사"), (2000, 3500), 0), ("중고 서버", ("어떤가게", "어떤가게"), (2000, 3500), 0),
+    ("중고 서버", ("어떤가게", "어떤가게"), (2000, 3000), 5500), ("중고 서버", ("어떤가게", "다른가게"), (2000, 3500), 5500),
+])
+def test_a_plan_paid_in_parts_is_counted_once_and_done(client: TestClient, w: World, plan: str, payees: tuple, amounts: tuple, left: int) -> None:
+    facts = OwnerFacts(w.svc, w.owner, w.company)
+    facts.create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=100_000), 0)
+    told = facts.create(dict(type="planned_payment", party=plan, date="2026-09-22", supply=5500), 0)
+    with w.db.transaction() as c:  # Told before the money moved.
+        w.db.replace(c, w.company, "owner_fact", told["id"], dict(told, said_at="2026-09-01T00:00:00+00:00"), told["revision"])
+    for payee, amount, day in zip(payees, amounts, ("2026-09-18", "2026-09-20")):
+        w.tx(kind="bank", direction="payment", counterparty=payee, net=amount, tax=0, gross=amount, event_date=day)
+    login(client, w.owner.username)
+    page = page_of(client, w)
+    assert -sum(i["amount"] for i in page["known"] if i["party"] == plan) == left and [p["done"] for p in page["plans"]] == [not left]

@@ -152,7 +152,7 @@
   function closingCard(data) {
     const past = data.closing;
     if (!past) return null;
-    const range = past.corporate_tax.range, node = profitCard(`${past.year}년 결산 이익 (예상)`, past, '법인세 신고가 끝날 때까지 보여 드립니다. ' + past.assumptions.join(' '), past.year);
+    const range = past.corporate_tax.range, node = profitCard(`${past.year}년 결산 이익 (예상)`, past, '4월까지, 그 뒤에도 법인세가 남아 있으면 낼 때까지 보여 드립니다. ' + past.assumptions.join(' '), past.year);
     const tax = line('법인세와 지방소득세 (예상)', won(past.corporate_tax.total)), notes = [tax];
     if (range) notes.push(element('p', `용도를 모르는 지출에 따라 ${won(range.low)}에서 ${won(range.high)} 사이입니다.`, 'muted'));
     node.querySelector('.big').after(...notes);
@@ -276,6 +276,8 @@
       plans.append(list);
       const late = data.known.filter(item => item.due && item.amount > 0).reduce((sum, item) => sum + item.amount, 0);
       if (late) plans.append(element('p', `예정일이 지난 입금 ${won(late)}은 내일 들어오는 것으로 계산했습니다. 들어오지 않으면 그만큼 모자랄 수 있습니다.`, 'muted'));
+      const unpaid = data.known.filter(item => item.due && item.amount < 0).reduce((sum, item) => sum - item.amount, 0);
+      if (unpaid) plans.append(element('p', `예정일이 지난 나갈 돈 ${won(unpaid)}은 내일 나가는 것으로 계산했습니다.`, 'muted'));
       now.append(plans);
     }
     const balances = element('div', undefined, 'now');
