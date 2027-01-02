@@ -27,3 +27,22 @@
 #view-money td small{display:block;white-space:nowrap;color:#5d7470;font-size:.8rem}
 #view-money td small+.amount{display:block;margin-top:6px}
 #view-money .total th,#view-money .total td{border-top:2px solid #cfdcd5;font-weight:700}
+#view-money .note{background:#fdf8ec;border-color:#e6d3a3}
+#view-money .asked{border-top:1px solid #ecdfbd;padding:10px 0}
+#view-money .asked p{margin:0 0 4px;font-size:1rem}
+#view-money .asked .muted{font-size:.88rem}
+#view-money .plans{margin:14px 0}
+#view-money .plans li{padding-bottom:6px}
+#view-money .plans li .line{min-height:0;padding-bottom:0}
+#view-money .foot{display:flex;justify-content:space-between;align-items:center;gap:10px}
+#view-money .acts{display:flex;gap:6px;flex:none}
+#view-money .acts button{min-height:40px;padding:6px 11px;font-size:.88rem;font-weight:500}
+#view-money .plan{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:14px 0;padding:14px;border:1px solid #dbe6e0;border-radius:12px;background:#f7faf8}
+#view-money .plan .chips{grid-column:1/-1;margin:0}
+#view-money .plan label{display:grid;gap:4px;font-size:.88rem;color:#4b6661;min-width:0}
+#view-money .plan input,#view-money .plan select,#view-money .payday input{width:100%;min-width:0;min-height:44px;border:1px solid #c9d8d1;border-radius:10px;padding:9px 11px;background:#fff;font:inherit;color:#203b3a}
+#view-money .payday{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+#view-money .payday input{flex:1 1 150px;width:auto}
+@media(max-width:720px){#view-money .plan{grid-template-columns:minmax(0,1fr)}}
+#view-money .working{position:sticky;top:8px;z-index:2;margin:14px 0;padding:12px 16px;border-radius:12px;background:#226b4f;color:#fff;font-weight:600}
+#view-money select{max-width:none}

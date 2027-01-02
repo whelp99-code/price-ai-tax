@@ -748,7 +748,7 @@ def outlook(books: Row, as_of: date, days: int = 60, taxes: Sequence[Row] = (), 
     snapshot = _snapshot(books, as_of)
     start = _cash(snapshot, as_of)
     if start["balance"] is None:
-        return dict(start=start, points=[], known=[], shortfall=None, uncertain=start["reason"], reason=start["reason"])
+        return dict(start=start, points=[], known=[], shortfall=None, uncertain=start["reason"], reason=start["reason"], carried=[], unplanned=None)
     basis = _basis(snapshot, as_of)
     misses = _misses(books, as_of) if misses is None else misses
     end = (as_of + timedelta(days)).isoformat()
@@ -785,7 +785,17 @@ def outlook(books: Row, as_of: date, days: int = 60, taxes: Sequence[Row] = (), 
         # Nobody knows the order within a day, so only its end counts.
         if balance < 0 and shortfall is None:
             shortfall = dict(date=when, amount=-balance, ids=list(dict.fromkeys(ids)))
-    return dict(start=start, points=points, known=known, carried=plan["carried"], shortfall=shortfall, uncertain=uncertain, reason=None)
+    return dict(start=start, points=points, known=known, carried=plan["carried"], shortfall=shortfall, uncertain=uncertain, reason=None,
+                unplanned=_unplanned(start["balance"], known, basis["open"]["payable"], skip, covered))
+
+
+def _unplanned(balance: int, known: list[Row], debts: list[tuple[str, Row]], skip: frozenset[str], covered: Mapping[str, int]) -> Row | None:
+    """What is owed to suppliers without a day to pay it: no shortage counts it, so it is told beside them."""
+    rest = [(i["id"], i["open"] - covered.get(i["id"], 0)) for _, i in debts if i["id"] not in skip and i["open"] > covered.get(i["id"], 0)]
+    if not rest:
+        return None
+    amount, moves = sum(a for _, a in rest), [i["amount"] for i in known]
+    return dict(amount=amount, ids=[i for i, _ in rest], left_now=balance - amount, left_after=None if None in moves else balance + sum(moves) - amount)
 
 
 def backtest(books: Row, cuts: Sequence[date], horizons: Sequence[int]) -> Row:

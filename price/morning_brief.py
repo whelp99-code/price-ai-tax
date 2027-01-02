@@ -68,6 +68,8 @@ def brief(books: Row, as_of: date, taxes: Sequence[Row] = (), misses: dict[int, 
         headline = f"{shortage['date']}에 {shortage['amount']:,}원이 부족할 것으로 보여요."
     elif start["reason"]:
         headline = start["reason"]
+    elif ahead["unplanned"] and ahead["unplanned"]["left_now"] < 0:
+        headline = f"지급일을 모르는 줄 돈 {ahead['unplanned']['amount']:,}원을 모두 내면 {-ahead['unplanned']['left_now']:,}원이 모자라요."
     elif unusual or schedule["overdue"] or questions:
         headline = "확인이 필요한 거래가 있어요."
     elif soon:

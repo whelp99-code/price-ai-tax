@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from price.api import create_app
 from price.bank_entries import NatureAnswer
+from price.owner_facts import OwnerFacts
 from tests.conftest import PASSWORD, World
 
 
@@ -102,3 +103,102 @@ def test_books_with_the_bank_alone_do_not_know_what_is_still_to_pay(w: World, mo
         assert (taxes["paid"], taxes["due"], [d["due"] for r in taxes["rows"] for d in r["dues"]]) == (300, None, [None, None, None])
         assert web.post(base + "/ask", json={"question": "앞으로 낼 세금 얼마야?"}).json()["figures"] == []
         assert [f["amount"] for f in web.post(base + "/ask", json={"question": "올해 세금 얼마야?"}).json()["figures"]] == [300]
+
+
+def page_of(client: TestClient, w: World) -> dict:
+    return client.get(f"/api/companies/{w.company}/owner/money").json()
+
+
+def test_the_owner_adds_changes_and_withdraws_a_plan(client: TestClient, w: World) -> None:
+    login(client, w.owner.username)
+    plans = f"/api/companies/{w.company}/owner/plans"
+    before = page_of(client, w)["year"]["revenue"]
+    made = client.post(plans, json=dict(type="unbilled_sale", party="창고 공사", date="2026-09-18", supply=5000, tax=500))
+    assert made.status_code == 201
+    shown, = page_of(client, w)["plans"]
+    assert page_of(client, w)["year"]["revenue"] == before + 5000 and (shown["supply"], shown["tax"], shown["billed"]) == (5000, 500, 0)
+    edit = dict(party="창고 공사", date="2026-09-19", supply=7000, tax=700)
+    assert client.post(f"{plans}/{shown['id']}", json=dict(edit, expected_revision=shown["revision"] + 1)).status_code == 409
+    assert client.post(f"{plans}/{shown['id']}", json=dict(edit, expected_revision=shown["revision"])).status_code == 200
+    changed, = page_of(client, w)["plans"]
+    assert page_of(client, w)["year"]["revenue"] == before + 7000 and changed["id"] != shown["id"]
+    assert client.post(f"{plans}/{shown['id']}/withdraw", json=dict(expected_revision=shown["revision"])).status_code == 409
+    assert client.post(f"{plans}/{changed['id']}/withdraw", json=dict(expected_revision=changed["revision"])).status_code == 200
+    assert page_of(client, w)["plans"] == [] and page_of(client, w)["year"]["revenue"] == before
+    with w.db.connect() as c:
+        assert w.db.verify_audit(c, w.company)["valid"] and len(w.db.list(c, w.company, "owner_fact")) == 2
+
+
+def test_plans_keep_roles_companies_and_other_facts_apart(client: TestClient, w: World) -> None:
+    plans, plan = f"/api/companies/{w.company}/owner/plans", dict(type="planned_payment", party="임대", date="2026-09-30", supply=100)
+    cash = OwnerFacts(w.svc, w.owner, w.company).create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=1), 0)
+    assert client.post(plans, json=plan).status_code == 401
+    login(client, w.reviewer.username)
+    assert client.post(plans, json=plan).status_code == 403
+    login(client, w.other_owner.username)
+    assert client.post(plans, json=plan).status_code == 404
+    login(client, w.owner.username)
+    assert client.post(f"{plans}/{cash['id']}/withdraw", json=dict(expected_revision=1)).status_code == 422
+    assert client.post(plans, json=dict(plan, type="opening_balance")).status_code == 422
+    for wrong in (dict(supply=0), dict(supply=1.5), dict(date="2026-13-01"), dict(party=" ")):
+        assert client.post(plans, json=dict(plan, **wrong)).status_code == 422
+    del client.headers["x-csrf-token"]
+    assert client.post(plans, json=plan).status_code == 403
+
+
+@pytest.mark.parametrize("same,revenue", [(True, 5600), (False, 10600)])
+def test_an_invoice_like_a_told_sale_counts_once_until_the_owner_answers(client: TestClient, w: World, same: bool, revenue: int) -> None:
+    login(client, w.owner.username)
+    base = f"/api/companies/{w.company}/owner"
+    earlier = page_of(client, w)["year"]["revenue"]
+    client.post(base + "/plans", json=dict(type="unbilled_sale", party="창고 공사", date="2026-09-18", supply=5000, tax=500))
+    w.tx(counterparty="모르는 회사", net=5600, tax=560, gross=6160, event_date="2026-09-19")
+    asked, = page_of(client, w)["to_confirm"]
+    assert page_of(client, w)["year"]["revenue"] == earlier + 5600 and (asked["once"], asked["net"], asked["supply"]) == (True, 5600, 5000)
+    assert client.post(f"{base}/plans/{asked['fact_id']}/bill", json=dict(invoice_id=asked["invoice_id"], same=same, expected_revision=asked["revision"])).status_code == 200
+    after = page_of(client, w)
+    assert after["to_confirm"] == [] and after["year"]["revenue"] == earlier + revenue
+    plan, = after["plans"]
+    assert plan["billed"] == (5000 if same else 0)
+    # Another day for the same plan keeps the answer.
+    client.post(f"{base}/plans/{plan['id']}", json=dict(party=plan["party"], date="2026-09-20", supply=5000, tax=500, expected_revision=plan["revision"]))
+    again = page_of(client, w)
+    assert again["to_confirm"] == [] and again["year"]["revenue"] == earlier + revenue
+
+
+def test_debts_without_a_day_are_told_until_they_have_one(client: TestClient, w: World) -> None:
+    OwnerFacts(w.svc, w.owner, w.company).create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=1000), 0)
+    bill = w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
+    login(client, w.owner.username)
+    base = f"/api/companies/{w.company}/owner"
+    page = page_of(client, w)
+    assert page["shortfall"] is None and (page["unplanned"]["amount"], page["unplanned"]["left_now"]) == (5500, page["balance"] - 5500)
+    assert client.post(base + "/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-19")).status_code == 422
+    assert client.post(base + "/paydays", json=dict(invoice_ids=["transaction_none"], date="2026-09-25")).status_code == 409
+    assert client.post(base + "/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-25")).json() == {"saved": 1}
+    page = page_of(client, w)
+    assert page["unplanned"] is None and page["shortfall"]["date"] == "2026-09-25"
+    client.post(base + "/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-28"))
+    page = page_of(client, w)
+    assert page["shortfall"]["date"] == "2026-09-28" and [p["invoice"] for p in page["plans"]] == [bill["id"]]
+
+
+def test_last_year_stays_on_the_page_until_its_tax_is_due(client: TestClient, w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    login(client, w.owner.username)
+    path = f"/api/companies/{w.company}/owner/money"
+    old = page_of(client, w)
+    assert old["closing"] is None
+    monkeypatch.setattr("price.insight_routes.today", lambda: date(2027, 1, 2))
+    page = page_of(client, w)
+    assert (page["closing"]["year"], page["closing"]["profit"], page["closing"]["corporate_tax"]["total"]) == (2026, old["year"]["profit"], old["corporate_tax"]["total"])
+    assert page["year"]["revenue"] == 0
+    assert client.get(path + "/lines/revenue?year=2026").json()["count"] == 2 and client.get(path + "/lines/revenue").json()["count"] == 0
+
+
+def test_no_shortage_is_said_with_the_debts_it_leaves_out(client: TestClient, w: World) -> None:
+    OwnerFacts(w.svc, w.owner, w.company).create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=1000), 0)
+    w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
+    login(client, w.owner.username)
+    said = client.post(f"/api/companies/{w.company}/owner/ask", json={"question": "돈 모자라는 날 있어?"}).json()["text"]
+    assert "5,500원은 넣지 않았습니다" in said and "모자랍니다" in said
+    assert "모자라요" in page_of(client, w)["brief"]

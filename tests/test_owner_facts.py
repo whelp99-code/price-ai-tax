@@ -111,3 +111,17 @@ def test_straight_line_preserves_odd_won_and_stops_after_life() -> None:
     asset: Row = dict(SALE, id="장비", link="매입", method="straight", life=4, supply=1001,
                       start_date="2026-07-31", type="asset_in_use")
     assert [yearly(asset, y)["amount"] for y in range(2025, 2032)] == [0, 125, 250, 250, 250, 126, 0]
+
+
+def test_a_plan_keeps_its_invoice_and_its_first_moment_when_changed(w: World, facts: OwnerFacts) -> None:
+    told = facts.create(dict(type="unbilled_sale", date="2026-09-12", party="창고 공사", supply=1000, tax=100), 0)
+    sale, cost = w.tx(), w.tx(direction="purchase", counterparty="공급사")
+    with pytest.raises(DomainError, match="견줄 수 있는"):
+        facts.bill(told["id"], cost["id"], True, 1)
+    paired = facts.bill(told["id"], sale["id"], True, 1)
+    assert paired["billed_by"] == [sale["id"]] and facts.bill(told["id"], sale["id"], False, 2)["billed_by"] == []
+    facts.bill(told["id"], sale["id"], True, 3)
+    changed = facts.edit(told["id"], dict(supply=1500), 4)
+    assert (changed["supply"], changed["tax"], changed["billed_by"], changed["said_at"]) == (1500, 100, [sale["id"]], told["said_at"])
+    w.svc.cancel_transaction(w.owner, w.company, sale["id"], sale["revision"], "잘못 끊음")
+    assert facts.edit(changed["id"], dict(date="2026-09-20"), changed["revision"]).get("billed_by", []) == []

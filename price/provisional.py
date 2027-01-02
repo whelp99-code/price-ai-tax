@@ -105,7 +105,7 @@ def as_known(books: Row, day: date) -> Row:
     """Won rows up to a day. Rows in another currency are listed apart, never added as won."""
     rows = [t for t in books["transactions"] if t["event_date"] <= day.isoformat()]
     foreign = [t for t in rows if t.get("currency", "KRW") != "KRW" and t.get("state") != "CANCELLED"]
-    return dict(books, transactions=[t for t in rows if t.get("currency", "KRW") == "KRW"], foreign=[t["id"] for t in foreign],
+    return dict(books, as_of=day.isoformat(), transactions=[t for t in rows if t.get("currency", "KRW") == "KRW"], foreign=[t["id"] for t in foreign],
                 card_uses=[u for u in books["card_uses"] if u["usedDate"] <= day.isoformat() and u.get("currency", "KRW") == "KRW"])
 
 
@@ -547,6 +547,8 @@ def _year(books: Row, year: int, seen: date, unpaid: dict[int, tuple[int | None,
             begun = int(f["start_date"][5:7]) if f["start_date"][:4] == str(year) else 1
             until = lambda n: strict_money(dep["amount"]) * n // dep["months"]
             for n in range(dep["months"]):
+                if f"{year}-{begun + n:02}" > books.get("as_of", last)[:7]:
+                    break  # Equipment costs nothing yet for the months to come.
                 add("depreciation_expense", until(n + 1) - until(n), "estimated",
                     dict(id=f["id"], event_date=max(f["start_date"], f"{year}-{begun + n:02}-01"), source_ids=list(dict.fromkeys([f["id"], f["link"], bought]))))
 
@@ -814,8 +816,8 @@ def statement(books: Row, start: date, end: date, paid_through: date | None = No
     result = dict(period=dict(start=first, end=last), lines=_ordered(lines), ids=ids, entries=entries, invoice_rules={k: v for k, v in y["rules"].items() if first <= y["by_id"][k]["event_date"] <= last},
                   revenue=totals["revenue"], cost_of_sales=totals["cost_of_sales"], expenses=expenses, profit=profit,
                   range=dict(low=min(profit, profit + totals["unknown"]), high=max(profit, profit + totals["unknown"])), vat=vat,
-                  assumptions=[f"종류를 모르는 매입 계산서 {len(assumed)}건 {sum(assumed):,}원은 사 온 값으로 보았습니다."] * bool(assumed) + partly
-                  + owner_facts.doubts(books["facts"], y["known"], books["identities"], last, books["allocations"]), open_questions=_purposes(questions))
+                  assumptions=[f"종류를 모르는 매입 계산서 {len(assumed)}건 {sum(assumed):,}원은 사 온 값으로 보았습니다."] * bool(assumed) + partly,
+                  to_confirm=owner_facts.to_confirm(books["facts"], y["known"], books["identities"], last, books["allocations"]), open_questions=_purposes(questions))
     result["told_open"] = {side: some for side, some in y["told_open"].items()}
     result["corporate_tax"] = _corporate(result, totals, start.year)
     if first[5:] != "01-01" or last[5:] != "12-31" or not y["whole"]:
