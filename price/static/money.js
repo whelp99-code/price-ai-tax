@@ -118,15 +118,16 @@
     node.append(element('h2', '예정 거래'), element('p', '아직 계산서나 통장에 없는 일을 적어 두면 이익, 세금과 예상 잔액에 넣습니다.', 'muted'));
     const bar = element('div', undefined, 'chips'); bar.append(button('새로 넣기', () => show(null), 'primary'));
     node.append(bar, place);
-    const over = element('ul'), ended = data.plans.filter(plan => plan.done || plan.billed >= plan.supply);
+    const over = element('ul'), ended = data.plans.filter(plan => plan.void || plan.done || plan.billed >= plan.supply);
     for (const plan of data.plans) {
       const row = element('li'), bills = plan.type === 'unbilled_sale' || plan.type === 'unbilled_cost', rest = plan.supply - plan.billed;
       row.append(line(`${day(plan.date)} ${plan.party}`, won(plan.supply + (bills ? 0 : plan.tax))));
       const foot = element('div', undefined, 'foot');
       foot.append(element('p', TYPES[plan.type] + (bills ? (plan.tax ? ' · 부가세 별도' : ' · 부가세 없음') : '')
-        + (plan.billed ? (rest ? ` · 계산서 ${won(plan.billed)} 들어옴, ${won(rest)} 남음` : ' · 계산서 들어옴') : plan.done ? ' · 통장에서 확인됨' : ''), 'muted'));
+        + (plan.void ? ' · 계산서가 취소됨' : plan.billed ? (rest ? ` · 계산서 ${won(plan.billed)} 들어옴, ${won(rest)} 남음` : ' · 계산서 들어옴') : plan.done ? ' · 통장에서 확인됨' : ''), 'muted'));
       const acts = element('div', undefined, 'acts');
-      acts.append(button('고치기', () => show(plan)), button('빼기', async () => { if (window.confirm(`'${plan.party}' 예정 거래를 뺄까요? 기록은 남습니다.`)) await save(`/owner/plans/${encodeURIComponent(plan.id)}/withdraw`, { expected_revision: plan.revision }, '뺐습니다.'); }));
+      if (!plan.void) acts.append(button('고치기', () => show(plan)));
+      acts.append(button('빼기', async () => { if (window.confirm(`'${plan.party}' 예정 거래를 뺄까요? 기록은 남습니다.`)) await save(`/owner/plans/${encodeURIComponent(plan.id)}/withdraw`, { expected_revision: plan.revision }, '뺐습니다.'); }));
       foot.append(acts);
       row.append(foot);
       (ended.includes(plan) ? over : list).append(row);

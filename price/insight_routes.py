@@ -5,7 +5,7 @@ Nothing here posts, pays or sends. What the owner tells is kept apart from the l
 from datetime import date, datetime, timedelta, timezone
 from threading import Lock
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import Depends
 from pydantic import Field
@@ -28,7 +28,7 @@ TOLD = ("unbilled_sale", "unbilled_cost", "planned_receipt", "planned_payment")
 
 
 class Plan(Input):
-    party: Text = Field(max_length=120)
+    party: Annotated[str, Field(min_length=1, max_length=120)]
     date: date
     supply: PositiveMoney
     tax: Money = 0
@@ -136,7 +136,7 @@ def _plans(books: dict, done: list[str]) -> list[dict]:
     """What the owner told of work and money to come, with how much of it has an invoice or has moved by now."""
     billed = owner_facts.invoiced(books["facts"], books["transactions"], books["identities"], books["allocations"])
     return sorted((dict(id=f["id"], revision=f.get("revision"), type=f["type"], party=f["party"], date=f["date"], supply=f["supply"], tax=f.get("tax", 0),
-                        invoice=f.get("link"), billed=sum(amount for _, _, amount in billed.get(f["id"], [])), done=f["id"] in done)
+                        invoice=f.get("link"), billed=sum(amount for _, _, amount in billed.get(f["id"], [])), done=f["id"] in done, void=bool(f.get("void")))
                    for f in books["facts"] if f["state"] == "ACTIVE" and _editable(f)), key=lambda p: (p["date"], p["party"]))
 
 

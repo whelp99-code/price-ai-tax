@@ -75,8 +75,11 @@ def load(service: Service, actor: Actor, company: str) -> Row:
                 backs.append(_taken_back(original, notes.get(t["id"]) or (end if re.fullmatch(r"\d{4}-\d\d-\d\d", end) else owner_facts.local_day(at)), at))
         identities |= {b["id"]: dict(identities[whole], transaction_id=b["id"]) for b in backs if (whole := b.get("cancels") or b["reduces"]) in identities}
         transactions += backs
+        # A pay day for an invoice that was cancelled since moves no money.
+        live, every = {t["id"] for t in transactions}, {t["id"] for t in rows(c, company, "transaction", include_cancelled=True)}
+        facts = [dict(f, void=True) if f["type"] in owner_facts.PLANS and f.get("link") in every - live else f for f in rows(c, company, owner_facts.KIND)]
         return with_cards(dict(version=version, transactions=transactions, allocations=service.allocations(c, company), identities=identities,
-                    card_uses=card_uses.one_spelling(rows(c, company, "card_use")), facts=rows(c, company, owner_facts.KIND),
+                    card_uses=card_uses.one_spelling(rows(c, company, "card_use")), facts=facts,
                     uploaded=dict(Counter(r["kind"] for r in rows(c, company, "source_record") if r.get("lifecycle") == "CURRENT"))))
 
 

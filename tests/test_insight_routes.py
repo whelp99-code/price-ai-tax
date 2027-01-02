@@ -200,7 +200,7 @@ def test_no_shortage_is_said_with_the_debts_it_leaves_out(client: TestClient, w:
     w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
     login(client, w.owner.username)
     said = client.post(f"/api/companies/{w.company}/owner/ask", json={"question": "돈 모자라는 날 있어?"}).json()["text"]
-    assert "5,500원은 넣지 않았습니다" in said and "모자랍니다" in said
+    assert "5,500원을 넣지 않았습니다" in said and "모자랍니다" in said
     assert "모자라요" in page_of(client, w)["brief"]
 
 
@@ -246,3 +246,49 @@ def test_a_pay_day_takes_the_place_of_a_plan_for_the_same_invoice(client: TestCl
     assert out() == [("2026-09-25", -5500), ("2026-09-26", -700)]
     client.post(f"/api/companies/{w.company}/owner/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-28"))
     assert out() == [("2026-09-26", -700), ("2026-09-28", -5500)]
+
+
+def test_a_pay_day_for_one_of_two_equal_invoices_leaves_an_unnamed_plan_alone(client: TestClient, w: World) -> None:
+    facts = OwnerFacts(w.svc, w.owner, w.company)
+    facts.create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=100_000), 0)
+    bill, _ = (w.tx(direction="purchase", counterparty=who, net=5000, tax=500, gross=5500, event_date="2026-09-10") for who in ("공급사", "설비사"))
+    facts.create(dict(type="planned_payment", party="임대", date="2026-09-26", supply=5500), 0)
+    login(client, w.owner.username)
+    owed = lambda page: (page["unplanned"] or {"amount": 0})["amount"] - sum(i["amount"] for i in page["known"])
+    before = owed(page_of(client, w))
+    client.post(f"/api/companies/{w.company}/owner/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-28"))
+    page = page_of(client, w)
+    assert owed(page) == before and page["unplanned"]["amount"] == 5500
+
+
+@pytest.mark.parametrize("direction,side", [("purchase", "payable"), ("sale", "receivable")])
+def test_a_pay_day_for_a_cancelled_invoice_moves_no_money(client: TestClient, w: World, direction: str, side: str) -> None:
+    OwnerFacts(w.svc, w.owner, w.company).create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=100_000), 0)
+    bill = w.tx(direction=direction, counterparty="공급사", net=2000, tax=200, gross=2200, event_date="2026-09-11")
+    login(client, w.owner.username)
+    client.post(f"/api/companies/{w.company}/owner/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-25"))
+    moves = lambda page: [abs(i["amount"]) for i in page["known"] if i["party"] == "공급사"]
+    assert moves(page_of(client, w)) == [2200]
+    w.svc.cancel_transaction(w.owner, w.company, bill["id"], bill["revision"], "합성 취소")
+    page = page_of(client, w)
+    plan, = page["plans"]
+    assert moves(page) == [] and plan["void"] and "공급사" not in {p["party"] for p in page[side]["parties"]}
+    assert client.post(f"/api/companies/{w.company}/owner/plans/{plan['id']}/withdraw", json=dict(expected_revision=plan["revision"])).status_code == 200
+
+
+def test_what_is_left_after_the_plans_is_one_figure_everywhere(client: TestClient, w: World) -> None:
+    facts = OwnerFacts(w.svc, w.owner, w.company)
+    facts.create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=20_000), 0)
+    w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
+    facts.create(dict(type="planned_payment", party="임대", date="2026-11-03", supply=3000), 0)
+    login(client, w.owner.username)
+    page = page_of(client, w)
+    said = client.post(f"/api/companies/{w.company}/owner/ask", json={"question": "돈 모자라는 날 있어?"}).json()["text"]
+    left = f"{abs(page['unplanned']['left_after']):,}원"
+    assert left in said and left in page["brief"]
+
+
+def test_a_plan_has_a_short_name(client: TestClient, w: World) -> None:
+    login(client, w.owner.username)
+    plan = lambda party: client.post(f"/api/companies/{w.company}/owner/plans", json=dict(type="planned_payment", party=party, date="2026-09-30", supply=100)).status_code
+    assert (plan("가" * 120), plan("가" * 121)) == (201, 422)
