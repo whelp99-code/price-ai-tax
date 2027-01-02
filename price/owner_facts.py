@@ -176,15 +176,18 @@ class OwnerFacts:
             self._finish(c, old, "REPLACED", replaced_by=str(new["id"]))
             return new
 
-    def schedule(self, bills: Sequence[Row], day: str) -> list[Row]:
-        """The day on which these open invoices are to be paid. A day told before for the same invoice gives way."""
+    def schedule(self, bills: Sequence[Row], day: str, standing: Mapping[str, str]) -> list[Row]:
+        """The day on which these open invoices are to be paid. A plan that stood for the same invoice gives way.
+
+        standing tells which plan, linked or not, the forecast already took for an invoice.
+        """
         with self.svc.db.transaction() as c:
             self.svc.auth.guard(c, self.actor, self.company, WRITERS)
             told = [f for f in self.svc.db.list(c, self.company, KIND) if f["state"] == "ACTIVE" and f["type"] in PLANS]
             saved = []
             for bill in bills:
                 new = self._insert(c, dict(bill, date=day))
-                for old in (f for f in told if f.get("link") == bill["link"]):
+                for old in (f for f in told if f.get("link") == bill["link"] or not f.get("link") and standing.get(str(bill["link"])) == f["id"]):
                     self._finish(c, old, "REPLACED", replaced_by=str(new["id"]))
                 saved.append(new)
             return saved

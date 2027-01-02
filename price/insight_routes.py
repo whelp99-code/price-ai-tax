@@ -247,8 +247,11 @@ def register_insight_routes(app, service, actor_dependency):
                  for p in owed[side]["parties"] for i in p["invoices"] if i["open"] > 0 and i["date"]}
         if len(set(data.invoice_ids)) != len(data.invoice_ids) or not set(data.invoice_ids) <= set(lines):
             raise DomainError("INVOICE_NOT_OPEN", "남은 금액이 있는 계산서가 아닙니다. 화면을 새로 고쳐 주세요.")
-        bills = [dict(type=kind, party=party, supply=line["open"], tax=0, link=ident) for ident in data.invoice_ids for party, line, kind in [lines[ident]]]
-        return dict(saved=len(told(a, company).schedule(bills, data.date.isoformat())))
+        # The plan is for the whole invoice, so what it still moves is what is open on that day, whatever was paid before.
+        bills = [dict(type=kind, party=party, supply=line["total"], tax=0, link=ident) for ident in data.invoice_ids for party, line, kind in [lines[ident]]]
+        plans = cash_forecast._project(cash_forecast._snapshot(books, today()), owed, today(), 366, ())["items"]
+        standing = {bill: item["ids"][0] for item in plans if item["basis"] == "owner" for bill in item["replaces"] if bill in lines}
+        return dict(saved=len(told(a, company).schedule(bills, data.date.isoformat(), standing)))
 
     @app.post(prefix + "/owner/ask")
     def owner_ask(company: str, data: Question, a: Actor = Depends(actor_dependency)):

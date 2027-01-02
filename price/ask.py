@@ -956,15 +956,15 @@ def answer(question: str, books: Row, as_of: date, meant: str | None = None) -> 
                 return stop(view["reason"])
             point, gap = view["points"][-1], view["shortfall"]
             if intent == "shortfall":
+                beside = " " + debts if (debts := cash_forecast.debts_said(view["unplanned"])) else ""
                 if gap:
-                    return show(gap["date"] + " 첫 부족액(알려진 일정 기준)", gap["amount"], gap["ids"])
-                if view["uncertain"]:
-                    return stop("모자라는지 아직 알 수 없어요. " + view["uncertain"])
-                known = [x for i in view["known"] for x in i["ids"]]
-                shown = show("부족액(알려진 일정 기준)", 0, [*view["start"]["ids"], *view["carried"], *known])
-                if debts := view["unplanned"]:  # Nothing is short only because nobody said when these are paid.
-                    left = debts["left_now"]
-                    shown["text"] += f" 다만 지급일을 모르는 줄 돈 {debts['amount']:,}원은 넣지 않았습니다. 지금 통장으로 모두 내면 {abs(left):,}원 {'모자랍니다' if left < 0 else '남습니다'}."
+                    shown = show(gap["date"] + " 첫 부족액(알려진 일정 기준)", gap["amount"], gap["ids"])
+                elif view["uncertain"]:
+                    return stop("모자라는지 아직 알 수 없어요. " + view["uncertain"] + beside)
+                else:
+                    known = [x for i in view["known"] for x in i["ids"]]
+                    shown = show("부족액(알려진 일정 기준)", 0, [*view["start"]["ids"], *view["carried"], *known])
+                shown["text"] += beside
                 return shown
             shown = show("예상 잔액", point["likely"], point["ids"], point["reason"])
             if shown["status"] != "answered":

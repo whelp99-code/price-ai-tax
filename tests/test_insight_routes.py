@@ -202,3 +202,47 @@ def test_no_shortage_is_said_with_the_debts_it_leaves_out(client: TestClient, w:
     said = client.post(f"/api/companies/{w.company}/owner/ask", json={"question": "돈 모자라는 날 있어?"}).json()["text"]
     assert "5,500원은 넣지 않았습니다" in said and "모자랍니다" in said
     assert "모자라요" in page_of(client, w)["brief"]
+
+
+def test_a_pay_day_for_a_partly_paid_invoice_moves_what_is_left(client: TestClient, w: World) -> None:
+    OwnerFacts(w.svc, w.owner, w.company).create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=9000), 0)
+    bill = w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
+    paid = w.tx(kind="bank", direction="payment", counterparty="공급사", net=1500, tax=0, gross=1500, event_date="2026-09-20")
+    w.svc.record_bank_nature(w.preparer, w.company, paid["id"], NatureAnswer(expected_revision=paid["revision"], value="invoice_settlement"))
+    login(client, w.owner.username)
+    assert page_of(client, w)["unplanned"]["amount"] == 4000
+    client.post(f"/api/companies/{w.company}/owner/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-25"))
+    page = page_of(client, w)
+    assert page["unplanned"] is None and [i["amount"] for i in page["known"] if i["party"] == "공급사"] == [-4000]
+
+
+@pytest.mark.parametrize("cash,plan,short", [(1000, 2000, 1000), (100_000, None, None), (1000, None, None)])
+def test_debts_without_a_day_are_told_beside_any_shortage(client: TestClient, w: World, cash: int, plan: int | None, short: int | None) -> None:
+    facts = OwnerFacts(w.svc, w.owner, w.company)
+    facts.create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=cash), 0)
+    w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
+    if plan:
+        facts.create(dict(type="planned_payment", party="임대", date="2026-09-25", supply=plan), 0)
+    login(client, w.owner.username)
+    page = page_of(client, w)
+    short = None if page["balance"] - (plan or 0) >= 0 else (plan or 0) - page["balance"]
+    assert (page["shortfall"] and page["shortfall"]["amount"]) == short
+    said = client.post(f"/api/companies/{w.company}/owner/ask", json={"question": "돈 모자라는 날 있어?"}).json()
+    after = f"{abs(page['unplanned']['left_after']):,}원"
+    for text in (said["text"], page["brief"]):
+        assert "지급일을 모르는 줄 돈 5,500원" in text and after in text
+    assert said["figures"][0]["amount"] == (short or 0)
+
+
+@pytest.mark.parametrize("party", ["공급사", "장비 대금"])
+def test_a_pay_day_takes_the_place_of_a_plan_for_the_same_invoice(client: TestClient, w: World, party: str) -> None:
+    facts = OwnerFacts(w.svc, w.owner, w.company)
+    facts.create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=100_000), 0)
+    bill = w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
+    facts.create(dict(type="planned_payment", party=party, date="2026-09-25", supply=5500), 0)
+    facts.create(dict(type="planned_payment", party="임대", date="2026-09-26", supply=700), 0)
+    login(client, w.owner.username)
+    out = lambda: sorted((i["date"], i["amount"]) for i in page_of(client, w)["known"] if i["amount"] < 0)
+    assert out() == [("2026-09-25", -5500), ("2026-09-26", -700)]
+    client.post(f"/api/companies/{w.company}/owner/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-28"))
+    assert out() == [("2026-09-26", -700), ("2026-09-28", -5500)]

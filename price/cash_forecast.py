@@ -798,6 +798,15 @@ def _unplanned(balance: int, known: list[Row], debts: list[tuple[str, Row]], ski
     return dict(amount=amount, ids=[i for i, _ in rest], left_now=balance - amount, left_after=None if None in moves else balance + sum(moves) - amount)
 
 
+def debts_said(debts: Row | None) -> str:
+    """One sentence on what the shortage leaves out, the same wherever a shortage is told."""
+    if not debts:
+        return ""
+    left = lambda n: f"{abs(n):,}원 {'모자랍니다' if n < 0 else '남습니다'}"
+    after = "" if debts["left_after"] is None else f", 알려진 일정대로 들어오고 나간 뒤 모두 내면 {left(debts['left_after'])}"
+    return f"지급일을 모르는 줄 돈 {debts['amount']:,}원은 넣지 않았습니다. 지금 통장으로 모두 내면 {left(debts['left_now'])}{after}."
+
+
 def backtest(books: Row, cuts: Sequence[date], horizons: Sequence[int]) -> Row:
     """Compare absolute KRW errors only inside observed bank history."""
     rows, evidence = [], {}
