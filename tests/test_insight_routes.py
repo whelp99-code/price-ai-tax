@@ -292,3 +292,15 @@ def test_a_plan_has_a_short_name(client: TestClient, w: World) -> None:
     login(client, w.owner.username)
     plan = lambda party: client.post(f"/api/companies/{w.company}/owner/plans", json=dict(type="planned_payment", party=party, date="2026-09-30", supply=100)).status_code
     assert (plan("가" * 120), plan("가" * 121)) == (201, 422)
+
+
+def test_a_plan_whose_money_moved_is_done(client: TestClient, w: World) -> None:
+    OwnerFacts(w.svc, w.owner, w.company).create(dict(type="opening_balance", balance_type="cash", date="2026-01-01", party="통장", amount=100_000), 0)
+    bill = w.tx(direction="purchase", counterparty="공급사", net=5000, tax=500, gross=5500, event_date="2026-09-10")
+    login(client, w.owner.username)
+    client.post(f"/api/companies/{w.company}/owner/paydays", json=dict(invoice_ids=[bill["id"]], date="2026-09-25"))
+    assert [p["done"] for p in page_of(client, w)["plans"]] == [False]
+    paid = w.tx(kind="bank", direction="payment", counterparty="공급사", net=5500, tax=0, gross=5500, event_date="2026-09-20")
+    w.svc.record_bank_nature(w.preparer, w.company, paid["id"], NatureAnswer(expected_revision=paid["revision"], value="invoice_settlement"))
+    page = page_of(client, w)
+    assert [p["done"] for p in page["plans"]] == [True] and not [i for i in page["known"] if i["party"] == "공급사"]

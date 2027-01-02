@@ -2277,3 +2277,10 @@ def test_equipment_costs_only_the_months_gone_by(day: date, months: int) -> None
     year = date(day.year, 1, 1), date(day.year, 12, 31)
     whole = lines(provisional.statement({k: v for k, v in known.items() if k != "as_of"}, *year))
     assert 0 < whole and lines(provisional.statement(known, *year)) == whole * months // (4 if day.year == 2026 else 12)
+
+
+def test_a_short_company_name_is_not_another_company_s_invoice() -> None:
+    old = dict(row("a", "sale", 500, "2026-09-01", party="한빛에너지"), created_at="2026-09-01T01:00:00+00:00")
+    known = books(old, later("i", 1200, party="다른손님"), facts=[unbilled("f", 1000, "한빛 창고")])
+    result = provisional.statement(known, *YEAR)
+    assert result["revenue"] == 2700 and [(q["company"], q["once"]) for q in result["to_confirm"]] == [("다른손님", False)]

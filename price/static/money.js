@@ -90,8 +90,8 @@
     for (const key of plan ? [plan.type] : Object.keys(TYPES).filter(key => key !== 'accrued_cost')) { const option = element('option', TYPES[key]); option.value = key; type.append(option); }
     for (const [value, text] of [['add', '부가세 별도'], ['in', '부가세 포함'], ['none', '부가세 없음']]) { const option = element('option', text); option.value = value; tax.append(option); }
     type.disabled = Boolean(plan); party.required = amount.required = true; party.maxLength = 120; party.value = plan?.party || '';
-    amount.inputMode = 'numeric'; amount.placeholder = '예: 1,000,000'; amount.value = plan ? Number(plan.supply).toLocaleString('ko-KR') : '';
-    const billed = () => type.value === 'unbilled_sale' || type.value === 'unbilled_cost', taxes = pick('부가세', tax);
+    amount.inputMode = 'numeric'; amount.placeholder = '예: 1,000,000'; amount.value = plan ? Number(plan.supply + (plan.type.startsWith('planned') ? plan.tax : 0)).toLocaleString('ko-KR') : '';
+    const billed = () => !type.value.startsWith('planned'), taxes = pick('부가세', tax);
     // Money that moves has its VAT inside; only work to be billed has one of its own.
     const shape = () => { taxes.hidden = !billed(); party.placeholder = billed() ? '예: 거래처 이름과 공사 이름' : '예: 거래처 이름'; };
     tax.value = plan && !plan.tax ? 'none' : 'add'; type.addEventListener('change', shape); shape();
@@ -120,10 +120,10 @@
     node.append(bar, place);
     const over = element('ul'), ended = data.plans.filter(plan => plan.void || plan.done || plan.billed >= plan.supply);
     for (const plan of data.plans) {
-      const row = element('li'), bills = plan.type === 'unbilled_sale' || plan.type === 'unbilled_cost', rest = plan.supply - plan.billed;
+      const row = element('li'), bills = !plan.type.startsWith('planned'), rest = plan.supply - plan.billed;
       row.append(line(`${day(plan.date)} ${plan.party}`, won(plan.supply + (bills ? 0 : plan.tax))));
       const foot = element('div', undefined, 'foot');
-      foot.append(element('p', TYPES[plan.type] + (bills ? (plan.tax ? ' · 부가세 별도' : ' · 부가세 없음') : '')
+      foot.append(element('p', TYPES[plan.type] + (!bills ? '' : plan.tax ? ' · 부가세 별도' : plan.type === 'accrued_cost' ? '' : ' · 부가세 없음')
         + (plan.void ? ' · 계산서가 취소됨' : plan.billed ? (rest ? ` · 계산서 ${won(plan.billed)} 들어옴, ${won(rest)} 남음` : ' · 계산서 들어옴') : plan.done ? ' · 통장에서 확인됨' : ''), 'muted'));
       const acts = element('div', undefined, 'acts');
       if (!plan.void) acts.append(button('고치기', () => show(plan)));

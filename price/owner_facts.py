@@ -352,10 +352,14 @@ def invoiced(facts: Sequence[Row], transactions: Sequence[Mapping], identities: 
                   and (o is f or " " in o["party"].strip() and (not (theirs := parties(o)) or keys[same[0]["id"]] in theirs))]
         if len(found.get(f["id"], [])) == before[f["id"]] and " " in f["party"].strip() and len(who) != 1 and len(same) == len(rivals) == 1:
             use(f, same[0])
+    def hinted(f: Row) -> set[str]:
+        """The companies of the books that the first word may be short for: another's invoice is then asked about, not taken."""
+        first = trade_name(f["party"].split()[0])
+        return {key for key, label in names[DIRECTIONS[f["type"]]].label.items() if len(first) > 1 and trade_name(label).startswith(first)}
     # A job of no known company and an invoice of nearly its size may be the same work. Until the owner says, they
     # count once: each job takes the nearest invoice that nothing else explains.
-    near = sorted(((abs(t["net"] - asked[f["id"]]) * 1000 // asked[f["id"]], f["date"], f["id"], t["id"], f, t) for f in waiting if asked[f["id"]] and not parties(f)
-                   for t in came[f["id"]] if t["net"] * 3 <= asked[f["id"]] * 4 and asked[f["id"]] * 3 <= t["net"] * 4), key=lambda p: p[:4])
+    near = sorted(((abs(t["net"] - asked[f["id"]]) * 1000 // asked[f["id"]], f["date"], f["id"], t["id"], f, t) for f in waiting if asked[f["id"]] and not parties(f) for short in [hinted(f)]
+                   for t in came[f["id"]] if (not short or keys[t["id"]] in short) and t["net"] * 3 <= asked[f["id"]] * 4 and asked[f["id"]] * 3 <= t["net"] * 4), key=lambda p: p[:4])
     for *_, f, t in near:
         if len(found.get(f["id"], [])) == before[f["id"]] and room[t["id"]] == t["net"]:
             use(f, t)

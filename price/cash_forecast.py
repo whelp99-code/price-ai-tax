@@ -576,7 +576,7 @@ def _project(snapshot: Row, balances: Row | None, as_of: date, days: int, taxes:
                         continue
             linked = f.get("link") and _bill_of(f, amount, snapshot, balances, billed, gone)
             if not linked and (shown := _carried_out(f, amount, snapshot, used, paid_for, by_hand)):
-                used.add(shown)  # On its day, late, or a few days early.
+                used.update([f["id"], shown])  # On its day, late, or a few days early.
                 billed.update(paid_for.get(shown, {}))  # Its invoice cannot stand for another plan.
                 continue
             # Money of this amount that went to another bill is why the plan still stands.
@@ -586,7 +586,7 @@ def _project(snapshot: Row, balances: Row | None, as_of: date, days: int, taxes:
             if bill:
                 billed.add(bill["id"])
                 if bill["open"] <= 0:
-                    used.update([bill["id"], *(p["id"] for p in bill["payments"])])  # Paid late or in parts.
+                    used.update([f["id"], bill["id"], *(p["id"] for p in bill["payments"])])  # Paid late or in parts.
                     continue
                 used.update(p["id"] for p in bill["payments"])  # Spent on this plan, though not enough.
                 amount = bill["open"] if amount > 0 else -bill["open"]
